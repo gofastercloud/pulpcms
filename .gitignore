@@ -1,0 +1,6 @@
+.jugular/
+.blood/
+dist/
+pulpcms
+*.o
+.DS_Store
