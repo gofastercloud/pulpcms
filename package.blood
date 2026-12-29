@@ -1,0 +1,8 @@
+Package {
+    name: "bordersquirrel_pulpcms"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    entry: "pulpcms.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: []
+}
