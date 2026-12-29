@@ -1,0 +1,326 @@
+namespace pulpcms.config
+
+test "parses single-site manifest with defaults" {
+    let raw = r#"
+[site]
+title = "BorderSquirrel Journal"
+base_url = "https://bordersquirrel.example"
+"#
+    let m = parse_manifest(raw)?
+    assert(m.workspace.name == "site")
+    assert(m.workspace.content_dir == "content")
+    assert(m.workspace.output_dir == "dist")
+    assert(m.workspace.assets_dir == "assets")
+    assert(m.workspace.release_mode == ReleaseMode.Approval)
+    assert(m.gates.a11y == true)
+    assert(m.gates.seo == true)
+    assert(m.gates.lighthouse_min == 90)
+    assert(m.gates.slop_max == 20)
+    assert(m.imagegen.enabled == false)
+    assert(m.imagegen.provider == ImageProvider.None)
+    assert(m.telemetry.enabled == false)
+    assert(m.sites.len() == 1)
+    assert(m.sites[0].id == "main")
+    assert(m.sites[0].title == "BorderSquirrel Journal")
+    assert(m.sites[0].base_url == "https://bordersquirrel.example")
+    assert(m.sites[0].deploy_target == DeployTarget.CloudflarePages)
+    assert(m.sites[0].release_mode == ReleaseMode.Approval)
+}
+
+test "parses multi-site manifest with gates imagegen and telemetry" {
+    let raw = r#"
+# Workspace configuration
+[workspace]
+name = "bordersquirrel-web"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+release_mode = "approval"
+
+[design]
+theme = "editorial"
+styles_path = "design/styles.json"
+components_dir = "design/components"
+palette = "slate"
+font_heading = "Instrument Serif"
+font_body = "Inter"
+
+[gates]
+a11y = true
+seo = true
+lighthouse_min = 95
+slop_max = 15
+
+[imagegen]
+enabled = true
+provider = "fal_ai"
+output_dir = "assets/generated"
+
+[telemetry]
+enabled = true
+socket_path = "/tmp/telltale.sock"
+
+[sites.main]
+title = "Main Site"
+base_url = "https://bordersquirrel.example"
+deploy_target = "cloudflare_pages"
+
+[sites.docs]
+title = "Docs Site"
+base_url = "https://docs.bordersquirrel.example"
+content_dir = "sites/docs/content"
+output_dir = "dist/docs"
+assets_dir = "sites/docs/assets"
+deploy_target = "github_pages"
+release_mode = "yolo"
+
+[sites.docs.design]
+theme = "technical"
+palette = "indigo"
+"#
+    let m = parse_manifest(raw)?
+    assert(m.workspace.name == "bordersquirrel-web")
+    assert(m.gates.lighthouse_min == 95)
+    assert(m.gates.slop_max == 15)
+    assert(m.imagegen.enabled == true)
+    assert(m.imagegen.provider == ImageProvider.FalAi)
+    assert(m.imagegen.output_dir == "assets/generated")
+    assert(m.telemetry.enabled == true)
+    assert(m.telemetry.socket_path == "/tmp/telltale.sock")
+    assert(m.sites.len() == 2)
+    assert(m.sites[0].id == "main")
+    assert(m.sites[0].release_mode == ReleaseMode.Approval)
+    assert(m.sites[0].deploy_target == DeployTarget.CloudflarePages)
+    assert(m.sites[1].id == "docs")
+    assert(m.sites[1].content_dir == "sites/docs/content")
+    assert(m.sites[1].output_dir == "dist/docs")
+    assert(m.sites[1].assets_dir == "sites/docs/assets")
+    assert(m.sites[1].release_mode == ReleaseMode.Yolo)
+    assert(m.sites[1].deploy_target == DeployTarget.GitHubPages)
+}
+
+test "resolves shared and per-site design system overrides" {
+    let raw = r#"
+[design]
+theme = "editorial"
+styles_path = "design/styles.json"
+components_dir = "design/components"
+palette = "slate"
+font_heading = "Instrument Serif"
+font_body = "Inter"
+
+[sites.main]
+title = "Main"
+base_url = "https://bordersquirrel.example"
+
+[sites.docs]
+title = "Docs"
+base_url = "https://docs.bordersquirrel.example"
+
+[sites.docs.design]
+theme = "technical"
+palette = "indigo"
+"#
+    let m = parse_manifest(raw)?
+    let main_ds = resolve_design(m, "main")?
+    assert(main_ds.theme == "editorial")
+    assert(main_ds.palette == "slate")
+    assert(main_ds.styles_path == "design/styles.json")
+    assert(main_ds.components_dir == "design/components")
+    assert(main_ds.font_heading == "Instrument Serif")
+    assert(main_ds.font_body == "Inter")
+
+    let docs_ds = resolve_design(m, "docs")?
+    assert(docs_ds.theme == "technical")
+    assert(docs_ds.palette == "indigo")
+    assert(docs_ds.styles_path == "design/styles.json")
+    assert(docs_ds.components_dir == "design/components")
+    assert(docs_ds.font_heading == "Instrument Serif")
+    assert(docs_ds.font_body == "Inter")
+
+    let err = try { let _ = resolve_design(m, "missing")?; ManifestError.MissingSite } catch { e => e }
+    assert(err is ManifestError.UnknownSite { id: "missing" })
+}
+
+test "rejects duplicate canonical site when [site] precedes [sites.main]" {
+    let raw = r#"
+[site]
+title = "Primary"
+base_url = "https://primary.example"
+
+[sites.main]
+title = "Duplicate Main"
+base_url = "https://dup.example"
+"#
+    let err = try { let _ = parse_manifest(raw)?; ManifestError.MissingSite } catch { e => e }
+    assert(err is ManifestError.DuplicateSite { id: "main", line: 6 })
+}
+
+test "rejects duplicate canonical site when [sites.main] precedes [site]" {
+    let raw = r#"
+[sites.main]
+title = "Primary"
+base_url = "https://primary.example"
+
+[site]
+title = "Duplicate Main"
+base_url = "https://dup.example"
+"#
+    let err = try { let _ = parse_manifest(raw)?; ManifestError.MissingSite } catch { e => e }
+    assert(err is ManifestError.DuplicateSite { id: "main", line: 6 })
+}
+
+test "rejects duplicate named site section" {
+    let raw = r#"
+[sites.docs]
+base_url = "https://docs.example"
+
+[sites.docs]
+base_url = "https://docs2.example"
+"#
+    let err = try { let _ = parse_manifest(raw)?; ManifestError.MissingSite } catch { e => e }
+    assert(err is ManifestError.DuplicateSite { id: "docs", line: 5 })
+}
+
+test "rejects missing site section" {
+    let raw = r#"
+[workspace]
+name = "empty"
+"#
+    let err = try { let _ = parse_manifest(raw)?; ManifestError.MissingField { section: "", key: "" } } catch { e => e }
+    assert(err == ManifestError.MissingSite)
+}
+
+test "rejects missing base_url on declared site" {
+    let raw = r#"
+[site]
+title = "No URL"
+"#
+    let err = try { let _ = parse_manifest(raw)?; ManifestError.MissingSite } catch { e => e }
+    assert(err == ManifestError.MissingField { section: "sites.main", key: "base_url" })
+}
+
+test "rejects path traversal and absolute paths" {
+    let traversal = r#"
+[workspace]
+content_dir = "../secrets"
+
+[site]
+base_url = "https://example.com"
+"#
+    let err1 = try { let _ = parse_manifest(traversal)?; ManifestError.MissingSite } catch { e => e }
+    assert(err1 is ManifestError.UnsafePath { section: "workspace", key: "content_dir", path: "../secrets", line: 3 })
+
+    let abs_path = r#"
+[site]
+base_url = "https://example.com"
+output_dir = "/etc/www"
+"#
+    let err2 = try { let _ = parse_manifest(abs_path)?; ManifestError.MissingSite } catch { e => e }
+    assert(err2 is ManifestError.UnsafePath { section: "site", key: "output_dir", path: "/etc/www", line: 4 })
+}
+
+test "rejects invalid image provider release mode and gate thresholds" {
+    let bad_provider = r#"
+[imagegen]
+provider = "unknown_backend"
+
+[site]
+base_url = "https://example.com"
+"#
+    let err1 = try { let _ = parse_manifest(bad_provider)?; ManifestError.MissingSite } catch { e => e }
+    assert(err1 is ManifestError.InvalidValue { section: "imagegen", key: "provider", value: "unknown_backend", line: 3 })
+
+    let bad_mode = r#"
+[workspace]
+release_mode = "shipit"
+
+[site]
+base_url = "https://example.com"
+"#
+    let err2 = try { let _ = parse_manifest(bad_mode)?; ManifestError.MissingSite } catch { e => e }
+    assert(err2 is ManifestError.InvalidValue { section: "workspace", key: "release_mode", value: "shipit", line: 3 })
+
+    let bad_gate = r#"
+[gates]
+lighthouse_min = 101
+
+[site]
+base_url = "https://example.com"
+"#
+    let err3 = try { let _ = parse_manifest(bad_gate)?; ManifestError.MissingSite } catch { e => e }
+    assert(err3 is ManifestError.InvalidValue { section: "gates", key: "lighthouse_min", value: "101", line: 3 })
+}
+
+test "rejects unknown section unknown key and duplicate key" {
+    let bad_section = r#"
+[bogus]
+foo = "bar"
+"#
+    let err1 = try { let _ = parse_manifest(bad_section)?; ManifestError.MissingSite } catch { e => e }
+    assert(err1 is ManifestError.UnknownSection { section: "bogus", line: 2 })
+
+    let bad_key = r#"
+[site]
+base_url = "https://example.com"
+surprise = "nope"
+"#
+    let err2 = try { let _ = parse_manifest(bad_key)?; ManifestError.MissingSite } catch { e => e }
+    assert(err2 is ManifestError.UnknownKey { section: "site", key: "surprise", line: 4 })
+
+    let dup_key = r#"
+[site]
+base_url = "https://example.com"
+base_url = "https://other.example"
+"#
+    let err3 = try { let _ = parse_manifest(dup_key)?; ManifestError.MissingSite } catch { e => e }
+    assert(err3 is ManifestError.DuplicateKey { section: "site", key: "base_url", line: 4 })
+}
+
+test "loads manifest hermetically using MemFs" {
+    let raw = r#"
+[site]
+title = "MemFs Site"
+base_url = "https://mem.example"
+release_mode = "yolo"
+"#
+    provide { std.sys.MemFs } {
+        std.sys.write_text("pulp.toml", raw)?
+        let m = load_manifest("pulp.toml")?
+        assert(m.sites.len() == 1)
+        assert(m.sites[0].id == "main")
+        assert(m.sites[0].title == "MemFs Site")
+        assert(m.sites[0].base_url == "https://mem.example")
+        assert(m.sites[0].release_mode == ReleaseMode.Yolo)
+
+        let missing = try { let _ = load_manifest("absent.toml")?; ManifestError.MissingSite } catch { e => e }
+        assert(missing is ManifestError.IoError { .. })
+    }
+}
+
+test "parses antigravity and codex image providers and literal strings" {
+    let raw = r#"
+[imagegen]
+enabled = true
+provider = 'antigravity'
+
+[sites.alpha]
+title = 'Alpha Blog'
+base_url = 'https://alpha.example'
+deploy_target = 'github_pages'
+
+[sites.beta]
+title = "Beta \"Quoted\""
+base_url = "http://beta.example"
+deploy_target = "cloudflare_pages"
+"#
+    let m = parse_manifest(raw)?
+    assert(m.imagegen.provider == ImageProvider.Antigravity)
+    assert(m.sites.len() == 2)
+    assert(m.sites[0].id == "alpha")
+    assert(m.sites[0].title == "Alpha Blog")
+    assert(m.sites[0].deploy_target == DeployTarget.GitHubPages)
+    assert(m.sites[1].id == "beta")
+    assert(m.sites[1].title == "Beta \"Quoted\"")
+    assert(m.sites[1].base_url == "http://beta.example")
+}

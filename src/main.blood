@@ -1,5 +1,30 @@
 namespace pulpcms
 
+pub fn version() -> str {
+    "0.1.0"
+}
+
+pub fn usage() -> str {
+    "pulpcms 0.1.0 — Git-native static CMS\nUsage: pulpcms [--version | --help]\n"
+}
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            let first = args[0]
+            if first == "--version" || first == "-V" || first == "version" {
+                let _ = try { std.sys.Stdio.write_out("${version()}\n")? } catch { _ => () }
+                return 0
+            }
+            if first == "--help" || first == "-h" || first == "help" {
+                let _ = try { std.sys.Stdio.write_out(usage())? } catch { _ => () }
+                return 0
+            }
+            std.sys.Stdio.eprintln("pulpcms: unknown argument '${first}'")
+            return 2
+        }
+        let _ = try { std.sys.Stdio.write_out(usage())? } catch { _ => () }
+        0
+    }
 }
