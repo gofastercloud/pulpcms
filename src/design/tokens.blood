@@ -397,7 +397,8 @@ pub fn tokens_to_css(tokens: TokenSet) -> str {
 
 /// Escapes a string value for safe embedding inside a `<script type="application/ld+json">` payload.
 pub fn escape_json_ld(value: str) -> str {
-    let out = std.text.Builder.new()
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let hex = "0123456789abcdef"
     let i: u64 = 0
     while i < value.len() {
         let b = value.byte(i)
@@ -411,7 +412,8 @@ pub fn escape_json_ld(value: str) -> str {
         else if b == 9 { out.push_str("\\t") }
         else if b < 32 {
             out.push_str("\\u00")
-            out.push_hex(b.to_u64(), 2, std.enc.Case.Lower)
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
         } else if b == 226 && i + 2 < value.len() && value.byte(i + 1) == 128 && value.byte(i + 2) == 168 {
             out.push_str("\\u2028")
             i = i + 2
@@ -423,5 +425,5 @@ pub fn escape_json_ld(value: str) -> str {
         }
         i = i + 1
     }
-    out.finish()
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
 }

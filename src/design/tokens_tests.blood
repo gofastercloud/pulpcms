@@ -1,0 +1,35 @@
+namespace pulpcms.design
+
+test "escapes JSON-LD safely across non-ASCII UTF-8 and control characters" {
+    assert(escape_json_ld("") == "")
+    assert(escape_json_ld("plain ASCII") == "plain ASCII")
+
+    // Multi-byte UTF-8: 3-byte em-dash/en-dash/quotes, 2-byte Latin, and 4-byte emoji.
+    let em_dash_text = "PulpCMS — calm, café-ready publishing – “fast” 🚀"
+    assert(escape_json_ld(em_dash_text) == em_dash_text)
+
+    // Mix non-ASCII with HTML/JSON breakout sequences.
+    let mixed = "A — </script> \"&\" \\ <tag>"
+    assert(escape_json_ld(mixed) == "A — \\u003c/script\\u003e \\\"\\u0026\\\" \\\\ \\u003ctag\\u003e")
+
+    // Verify U+2028, U+2029, and low ASCII control byte escaping alongside an em-dash.
+    let special = std.bytes.Bytes.new()
+    special.push_byte(7)
+    special.push_str(" — ")
+    special.push_byte(226)
+    special.push_byte(128)
+    special.push_byte(168)
+    special.push_str("/")
+    special.push_byte(226)
+    special.push_byte(128)
+    special.push_byte(169)
+    special.push_str("\n\r\t")
+    let special_str = try { std.bytes.Bytes.into_str(move special)? } catch { _ => "" }
+    assert(escape_json_ld(special_str) == "\\u0007 — \\u2028/\\u2029\\n\\r\\t")
+
+    // Ensure webpage JSON-LD rendering handles non-ASCII headings and descriptions.
+    let json_ld = render_webpage_json_ld("News — Autumn 2026", "Café notes & </script>", "https://bordersquirrel.example")
+    assert(json_ld.contains("News — Autumn 2026"))
+    assert(json_ld.contains("Café notes \\u0026 \\u003c/script\\u003e"))
+    assert(!json_ld.contains("</script>"))
+}
