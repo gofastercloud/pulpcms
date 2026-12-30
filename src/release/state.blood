@@ -1,0 +1,411 @@
+namespace pulpcms.release
+
+/// Default directory storing per-release state records inside the repository workspace.
+pub const RELEASE_STATE_DIR: str = ".pulpcms/releases"
+
+/// Schema version written into serialised release state JSON files.
+pub const RELEASE_SCHEMA_VERSION: u64 = 1
+
+/// Lifecycle state for a site release under either Approval or YOLO mode.
+@derive(Copy, Eq, Show)
+pub enum ReleaseStatus { PendingApproval, Approved, Rejected, BlockedByGate, StagedPreview, Published }
+
+/// Structured fail-closed errors returned by release state, deployer, and workflow modules.
+@derive(Eq, Show)
+pub enum ReleaseError {
+    UnsafePath { path: str },
+    SymlinkRefused { path: str },
+    InvalidInput { field: str, value: str },
+    GateFailed { site_id: str, reasons: Vec<str> },
+    ApprovalRequired { site_id: str, release_id: str },
+    InvalidTransition { from: str, to: str },
+    NotFound { release_id: str },
+    SerialiseError { message: str },
+    TargetMismatch { site_id: str, expected: str, actual: str },
+    MissingCredentials { env_var: str },
+    DeployFailed { target: str, message: str },
+    IoError { path: str, message: str },
+}
+
+/// Outcome of evaluating the mandatory hard quality floor across a11y, SEO, Lighthouse, and slop.
+@derive(Eq, Show)
+pub struct QualityFloorCheck {
+    passed: bool, a11y_ok: bool, seo_ok: bool,
+    lighthouse_score: u64, lighthouse_min: u64, slop_score: u64, slop_max: u64,
+    error_count: u64, reasons: Vec<str>,
+}
+
+/// Persistent JSON record tracking a single release through gating, staging, approval, and deploy.
+@derive(Eq, Show)
+pub struct ReleaseRecord {
+    version: u64 = 1, release_id: str, site_id: str, mode: str, target: str, status: str,
+    output_dir: str, staging_url: str = "", production_url: str = "",
+    gate_passed: bool, gate_reasons: Vec<str> = Vec.new(),
+    lighthouse_score: u64 = 0, slop_score: u64 = 0,
+    decided_by: str = "", decision_note: str = "", created_at: str = "", decided_at: str = "", commit_sha: str = "",
+}
+
+/// Human approval or rejection decision applied via `pulpcms release approve|reject`.
+@derive(Eq, Show)
+pub struct ApprovalDecision { approved: bool, actor: str, note: str = "", decided_at: str = "" }
+
+@derive(std.Json)
+priv struct ReleaseRecordDto {
+    version: u64, release_id: str, site_id: str, mode: str, target: str, status: str,
+    output_dir: str, staging_url: str, production_url: str,
+    gate_passed: bool, gate_reasons: Vec<str>, lighthouse_score: u64, slop_score: u64,
+    decided_by: str, decision_note: str, created_at: str, decided_at: str, commit_sha: str,
+}
+
+/// Returns the canonical wire string for a `ReleaseMode`.
+pub fn format_mode(mode: pulpcms.config.ReleaseMode) -> str {
+    match mode { .Approval => "approval", .Yolo => "yolo" }
+}
+
+/// Returns the canonical wire string for a `DeployTarget`.
+pub fn format_target(target: pulpcms.config.DeployTarget) -> str {
+    match target { .CloudflarePages => "cloudflare_pages", .GitHubPages => "github_pages" }
+}
+
+/// Returns the canonical wire string for a `ReleaseStatus`.
+pub fn format_status(status: ReleaseStatus) -> str {
+    match status {
+        .PendingApproval => "pending_approval", .Approved => "approved", .Rejected => "rejected",
+        .BlockedByGate => "blocked_by_gate", .StagedPreview => "staged_preview", .Published => "published",
+    }
+}
+
+/// Parses a canonical release status string.
+pub fn parse_status(raw: str) -> Option<ReleaseStatus> {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "pending_approval" => .Some(.PendingApproval), "approved" => .Some(.Approved),
+        "rejected" => .Some(.Rejected), "blocked_by_gate" => .Some(.BlockedByGate),
+        "staged_preview" => .Some(.StagedPreview), "published" => .Some(.Published), _ => .None,
+    }
+}
+
+/// Returns true when `raw` matches `[a-z0-9][a-z0-9_-]*` without a trailing hyphen.
+pub fn is_valid_identifier(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 80 { return false }
+    let first = raw.byte(0)
+    if !((first >= 97 && first <= 122) || (first >= 48 && first <= 57)) || raw.byte(raw.len() - 1) == 45 {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+/// Returns true when `value` contains any ASCII control byte (`0x00`–`0x1F` or `0x7F`).
+pub fn has_control_byte(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+/// Validates that `path` is a safe relative path without traversal, backslashes, or NUL bytes.
+pub fn require_safe_release_path(path: str) fails { ReleaseError } {
+    if !pulpcms.content.is_safe_rel_path(path) { fail .UnsafePath { path: path.clone() } }
+}
+
+/// Validates that `raw` is a safe single-line non-empty token without control bytes or `..`.
+pub fn require_safe_token(field: str, raw: str) fails { ReleaseError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() || trimmed != raw || has_control_byte(raw) || raw.contains("..") {
+        fail .InvalidInput { field: field.clone(), value: raw.clone() }
+    }
+}
+
+/// Escapes backslashes and double quotes for safe inclusion inside TOML/YAML double-quoted scalars.
+pub fn escape_double_quoted(value: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 92 { out.push_str("\\\\") }
+        else if b == 34 { out.push_str("\\\"") }
+        else { out.push_byte(b) }
+    }
+    out.finish()
+}
+
+/// Converts raw bytes to UTF-8 text, failing closed with `SerialiseError` on malformed sequences.
+pub fn serialise_bytes_checked(raw: [u8]) -> str fails { ReleaseError } {
+    try { std.bytes.to_str(raw)? } catch {
+        std.Malformed { at } => fail .SerialiseError { message: "invalid UTF-8 during serialisation at byte ${at}" }
+    }
+}
+
+/// Finalises a JSON byte buffer to UTF-8 text, propagating serialisation failures instead of returning `""`.
+pub fn serialise_json_checked(out: std.bytes.Bytes) -> str fails { ReleaseError } {
+    try { out.to_str()? } catch {
+        std.Malformed { at } => fail .SerialiseError { message: "JSON serialisation failed at byte ${at}" }
+    }
+}
+
+/// Appends a JSON boolean field (`"key": true|false`) with optional leading comma.
+pub fn push_json_bool(mut out: std.bytes.Bytes, key: str, value: bool, comma: bool) {
+    if comma { out.push_str(", ") }
+    out.push_str("\"${key}\": ")
+    out.push_str(if value { "true" } else { "false" })
+}
+
+/// Appends a JSON string array field (`"key": ["a", "b"]`) with optional leading comma.
+pub fn push_json_str_array(mut out: std.bytes.Bytes, key: str, items: [str], comma: bool) {
+    if comma { out.push_str(", ") }
+    out.push_str("\"${key}\": [")
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push_str(", ") }
+        std.json.push_str(mut out, items[i])
+        i = i + 1
+    }
+    out.push_str("]")
+}
+
+priv fn map_media_err(err: pulpcms.media.MediaError) -> ReleaseError {
+    match err {
+        .UnsafePath { path } => .UnsafePath { path: path.clone() },
+        .SymlinkRefused { path } => .SymlinkRefused { path: path.clone() },
+        .IoError { path, message } => .IoError { path: path.clone(), message: message.clone() },
+        other => .IoError { path: "", message: "${other}" },
+    }
+}
+
+/// Checks every path prefix and leaf against symlinks and traversal, returning whether the leaf exists.
+pub fn ensure_release_no_symlink_chain(path: str) -> bool needs { std.sys.Fs } fails { ReleaseError } {
+    try { pulpcms.media.ensure_no_symlink_chain(path)? } catch { e => fail map_media_err(e) }
+}
+
+/// Writes UTF-8 text to `path` after verifying no parent directory or leaf segment is a symlink.
+pub fn write_safe_release_text(path: str, body: str) needs { std.sys.Fs } fails { ReleaseError } {
+    try { pulpcms.media.write_safe_text(path, body)? } catch { e => fail map_media_err(e) }
+}
+
+priv fn has_category_error(report: pulpcms.gate.GateReport, include_a11y: bool, include_seo: bool) -> bool {
+    for f in report.findings {
+        if f.severity != pulpcms.gate.Severity.Error { continue }
+        if include_a11y && (f.category == pulpcms.gate.GateCategory.A11y || f.category == pulpcms.gate.GateCategory.Contrast) { return true }
+        if include_seo && f.category == pulpcms.gate.GateCategory.Seo { return true }
+    }
+    false
+}
+
+/// Evaluates the hard quality floor enforced identically in BOTH Approval and YOLO release modes.
+pub fn check_quality_floor(gates: pulpcms.config.GatesConfig, summary: pulpcms.gate.SiteGateSummary) -> QualityFloorCheck {
+    let reasons = Vec.new<str>()
+    let a11y_ok = !gates.a11y || !has_category_error(summary.audit, true, false)
+    let seo_ok = !gates.seo || !has_category_error(summary.audit, false, true)
+    if !a11y_ok { reasons.push("accessibility or contrast gate failed") }
+    if !seo_ok { reasons.push("SEO gate failed") }
+    if !summary.audit.passed && a11y_ok && seo_ok { reasons.push("web hygiene or link integrity gate failed (${summary.audit.errors} error(s))") }
+    if !summary.lighthouse.passed || summary.lighthouse.composite < gates.lighthouse_min {
+        reasons.push("Lighthouse score ${summary.lighthouse.composite} below minimum ${gates.lighthouse_min}")
+    }
+    if !summary.slop.passed || summary.slop.avg_score > gates.slop_max {
+        reasons.push("SlopTotal score ${summary.slop.avg_score} exceeds ceiling ${gates.slop_max}")
+    }
+    if !summary.passed && reasons.is_empty() { reasons.push("site quality gate summary reported failure") }
+    QualityFloorCheck {
+        passed: reasons.is_empty() && summary.passed, a11y_ok, seo_ok,
+        lighthouse_score: summary.lighthouse.composite, lighthouse_min: gates.lighthouse_min,
+        slop_score: summary.slop.avg_score, slop_max: gates.slop_max,
+        error_count: summary.audit.errors + pulpcms.gate.count_errors(summary.lighthouse.findings), reasons,
+    }
+}
+
+/// Creates the initial release record from a quality-floor evaluation.
+/// Failed quality checks ALWAYS yield `blocked_by_gate` in both Approval and YOLO modes.
+pub fn evaluate_release_state(
+    site: pulpcms.config.SiteConfig, release_id: str, check: QualityFloorCheck, commit_sha: str, created_at: str,
+) -> ReleaseRecord fails { ReleaseError } {
+    if !is_valid_identifier(release_id) { fail .InvalidInput { field: "release_id", value: release_id.clone() } }
+    require_safe_release_path(site.output_dir)?
+    if !commit_sha.is_empty() { require_safe_token("commit_sha", commit_sha)? }
+    if !created_at.is_empty() { require_safe_token("created_at", created_at)? }
+    let status = if !check.passed { ReleaseStatus.BlockedByGate }
+        else if site.release_mode == pulpcms.config.ReleaseMode.Yolo { ReleaseStatus.Approved }
+        else { ReleaseStatus.PendingApproval }
+    let auto = status == ReleaseStatus.Approved
+    ReleaseRecord {
+        version: RELEASE_SCHEMA_VERSION, release_id: release_id.clone(), site_id: site.id.clone(),
+        mode: format_mode(site.release_mode), target: format_target(site.deploy_target),
+        status: format_status(status), output_dir: site.output_dir.clone(),
+        gate_passed: check.passed, gate_reasons: check.reasons.clone(),
+        lighthouse_score: check.lighthouse_score, slop_score: check.slop_score,
+        decided_by: if auto { "yolo-policy" } else { "" },
+        decision_note: if auto { "auto-approved after passing all quality gates" } else { "" },
+        created_at: created_at.clone(), decided_at: if auto { created_at.clone() } else { "" },
+        commit_sha: commit_sha.clone(),
+    }
+}
+
+/// Records a staging preview URL on a gate-passing release prior to production promotion.
+pub fn mark_staged_preview(record: ReleaseRecord, staging_url: str) -> ReleaseRecord fails { ReleaseError } {
+    if !record.gate_passed { fail .GateFailed { site_id: record.site_id.clone(), reasons: record.gate_reasons.clone() } }
+    if !pulpcms.content.is_http_url(staging_url) || has_control_byte(staging_url) {
+        fail .InvalidInput { field: "staging_url", value: staging_url.clone() }
+    }
+    let st = parse_status(record.status) ?? ReleaseStatus.BlockedByGate
+    if st != ReleaseStatus.PendingApproval && st != ReleaseStatus.Approved && st != ReleaseStatus.StagedPreview {
+        fail .InvalidTransition { from: record.status.clone(), to: "staged_preview" }
+    }
+    let next = record.clone()
+    next.staging_url = staging_url.clone()
+    if st == ReleaseStatus.PendingApproval { next.status = format_status(.StagedPreview) }
+    next
+}
+
+/// Applies a human approve or reject decision. Gate-blocked releases can never be approved.
+pub fn apply_approval_decision(record: ReleaseRecord, decision: ApprovalDecision) -> ReleaseRecord fails { ReleaseError } {
+    let actor = std.text.trim(decision.actor)
+    if actor.is_empty() || has_control_byte(actor) { fail .InvalidInput { field: "actor", value: decision.actor.clone() } }
+    if has_control_byte(decision.note) { fail .InvalidInput { field: "note", value: decision.note.clone() } }
+    if !decision.decided_at.is_empty() { require_safe_token("decided_at", decision.decided_at)? }
+    if decision.approved && !record.gate_passed { fail .GateFailed { site_id: record.site_id.clone(), reasons: record.gate_reasons.clone() } }
+    let st = parse_status(record.status) ?? ReleaseStatus.BlockedByGate
+    if st != ReleaseStatus.PendingApproval && st != ReleaseStatus.StagedPreview {
+        fail .InvalidTransition { from: record.status.clone(), to: if decision.approved { "approved" } else { "rejected" } }
+    }
+    let next = record.clone()
+    next.status = format_status(if decision.approved { ReleaseStatus.Approved } else { ReleaseStatus.Rejected })
+    next.decided_by = actor; next.decision_note = decision.note.clone(); next.decided_at = decision.decided_at.clone()
+    next
+}
+
+/// Marks an approved, gate-passing release as published with its live production URL.
+pub fn mark_published(record: ReleaseRecord, production_url: str) -> ReleaseRecord fails { ReleaseError } {
+    if !record.gate_passed { fail .GateFailed { site_id: record.site_id.clone(), reasons: record.gate_reasons.clone() } }
+    if !pulpcms.content.is_http_url(production_url) || has_control_byte(production_url) {
+        fail .InvalidInput { field: "production_url", value: production_url.clone() }
+    }
+    let st = parse_status(record.status) ?? ReleaseStatus.BlockedByGate
+    if st == ReleaseStatus.PendingApproval || st == ReleaseStatus.StagedPreview {
+        fail .ApprovalRequired { site_id: record.site_id.clone(), release_id: record.release_id.clone() }
+    }
+    if st != ReleaseStatus.Approved { fail .InvalidTransition { from: record.status.clone(), to: "published" } }
+    let next = record.clone()
+    next.status = format_status(.Published)
+    next.production_url = production_url.clone()
+    next
+}
+
+/// Ensures a release passed the hard quality floor and matches the expected target and approval state.
+pub fn assert_deployable(record: ReleaseRecord, expected_target: str, preview: bool) fails { ReleaseError } {
+    if !record.gate_passed { fail .GateFailed { site_id: record.site_id.clone(), reasons: record.gate_reasons.clone() } }
+    if record.target != expected_target {
+        fail .TargetMismatch { site_id: record.site_id.clone(), expected: expected_target.clone(), actual: record.target.clone() }
+    }
+    let st = parse_status(record.status) ?? ReleaseStatus.BlockedByGate
+    if preview {
+        if st != ReleaseStatus.PendingApproval && st != ReleaseStatus.Approved && st != ReleaseStatus.StagedPreview {
+            fail .InvalidTransition { from: record.status.clone(), to: "staged_preview" }
+        }
+    } else if st == ReleaseStatus.PendingApproval || st == ReleaseStatus.StagedPreview {
+        fail .ApprovalRequired { site_id: record.site_id.clone(), release_id: record.release_id.clone() }
+    } else if st != ReleaseStatus.Approved {
+        fail .InvalidTransition { from: record.status.clone(), to: "published" }
+    }
+}
+
+/// Serialises a `ReleaseRecord` deterministically as JSON, failing closed on UTF-8 errors.
+pub fn encode_release_record(record: ReleaseRecord) -> str fails { ReleaseError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  ")
+    pulpcms.media.push_json_u64(mut out, "version", record.version, false)
+    pulpcms.media.push_json_field(mut out, "release_id", record.release_id, true)
+    pulpcms.media.push_json_field(mut out, "site_id", record.site_id, true)
+    pulpcms.media.push_json_field(mut out, "mode", record.mode, true)
+    pulpcms.media.push_json_field(mut out, "target", record.target, true)
+    pulpcms.media.push_json_field(mut out, "status", record.status, true)
+    pulpcms.media.push_json_field(mut out, "output_dir", record.output_dir, true)
+    pulpcms.media.push_json_field(mut out, "staging_url", record.staging_url, true)
+    pulpcms.media.push_json_field(mut out, "production_url", record.production_url, true)
+    push_json_bool(mut out, "gate_passed", record.gate_passed, true)
+    push_json_str_array(mut out, "gate_reasons", record.gate_reasons, true)
+    pulpcms.media.push_json_u64(mut out, "lighthouse_score", record.lighthouse_score, true)
+    pulpcms.media.push_json_u64(mut out, "slop_score", record.slop_score, true)
+    pulpcms.media.push_json_field(mut out, "decided_by", record.decided_by, true)
+    pulpcms.media.push_json_field(mut out, "decision_note", record.decision_note, true)
+    pulpcms.media.push_json_field(mut out, "created_at", record.created_at, true)
+    pulpcms.media.push_json_field(mut out, "decided_at", record.decided_at, true)
+    pulpcms.media.push_json_field(mut out, "commit_sha", record.commit_sha, true)
+    out.push_str("\n}\n")
+    serialise_json_checked(out)?
+}
+
+/// Decodes and validates a release record JSON document, failing closed on malformed input.
+pub fn decode_release_record(raw: str) -> ReleaseRecord fails { ReleaseError } {
+    let dto: ReleaseRecordDto = try { std.json.decode<ReleaseRecordDto>(raw)? } catch { e => fail .SerialiseError { message: "${e}" } }
+    if dto.version != RELEASE_SCHEMA_VERSION { fail .SerialiseError { message: "unsupported release schema version ${dto.version}" } }
+    if !is_valid_identifier(dto.release_id) { fail .InvalidInput { field: "release_id", value: dto.release_id.clone() } }
+    require_safe_release_path(dto.output_dir)?
+    let .Some(_) = parse_status(dto.status) else { fail .InvalidInput { field: "status", value: dto.status.clone() } }
+    ReleaseRecord {
+        version: dto.version, release_id: dto.release_id, site_id: dto.site_id, mode: dto.mode,
+        target: dto.target, status: dto.status, output_dir: dto.output_dir,
+        staging_url: dto.staging_url, production_url: dto.production_url,
+        gate_passed: dto.gate_passed, gate_reasons: dto.gate_reasons,
+        lighthouse_score: dto.lighthouse_score, slop_score: dto.slop_score,
+        decided_by: dto.decided_by, decision_note: dto.decision_note,
+        created_at: dto.created_at, decided_at: dto.decided_at, commit_sha: dto.commit_sha,
+    }
+}
+
+/// Computes the safe relative JSON path for a release state record.
+pub fn release_record_path(state_dir: str, release_id: str) -> str fails { ReleaseError } {
+    require_safe_release_path(state_dir)?
+    if !is_valid_identifier(release_id) { fail .InvalidInput { field: "release_id", value: release_id.clone() } }
+    pulpcms.media.join_media_path(state_dir, "${release_id}.json")
+}
+
+/// Persists `record` to `<state_dir>/<release_id>.json` refusing symlinks and unsafe paths.
+pub fn save_release_record(state_dir: str, record: ReleaseRecord) -> str needs { std.sys.Fs } fails { ReleaseError } {
+    let path = release_record_path(state_dir, record.release_id)?
+    write_safe_release_text(path, encode_release_record(record)?)?
+    path
+}
+
+/// Loads a release record from `<state_dir>/<release_id>.json` refusing symlinks and unsafe paths.
+pub fn load_release_record(state_dir: str, release_id: str) -> ReleaseRecord needs { std.sys.Fs } fails { ReleaseError } {
+    let path = release_record_path(state_dir, release_id)?
+    if !ensure_release_no_symlink_chain(path)? { fail .NotFound { release_id: release_id.clone() } }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound { release_id: release_id.clone() }
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "failed to read release record" }
+        std.Malformed { .. } => fail .SerialiseError { message: "invalid UTF-8 in release record" }
+    }
+    decode_release_record(raw)?
+}
+
+/// CLI handler for `pulpcms release approve|reject --id <id> --by <actor> [--note <text>] [--dir <dir>] [--at <iso>]`.
+pub fn run_release_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() || (args[0] != "approve" && args[0] != "reject") {
+        std.sys.Stdio.eprintln("usage: pulpcms release approve|reject --id <release-id> --by <actor> [--note <text>] [--dir <state-dir>] [--at <iso>]")
+        return 2
+    }
+    let approved = args[0] == "approve"
+    let release_id = ""; let actor = ""; let note = ""; let state_dir = RELEASE_STATE_DIR; let decided_at = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if i + 1 >= args.len() { std.sys.Stdio.eprintln("pulpcms release: missing value for '${args[i]}'"); return 2 }
+        let arg = args[i]; let val = args[i + 1].clone()
+        if arg == "--id" { release_id = val }
+        else if arg == "--by" { actor = val }
+        else if arg == "--note" { note = val }
+        else if arg == "--dir" { state_dir = val }
+        else if arg == "--at" { decided_at = val }
+        else { std.sys.Stdio.eprintln("pulpcms release: unknown flag '${arg}'"); return 2 }
+        i = i + 2
+    }
+    let updated = try {
+        let next = apply_approval_decision(load_release_record(state_dir, release_id)?, ApprovalDecision { approved, actor, note, decided_at })?
+        let _ = save_release_record(state_dir, next.clone())?
+        next
+    } catch { e => { std.sys.Stdio.eprintln("pulpcms release: ${e}"); return 1 } }
+    let _ = try { std.sys.Stdio.write_out("release ${updated.release_id}: ${updated.status}\n")? } catch { _ => () }
+    0
+}

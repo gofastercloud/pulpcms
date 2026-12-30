@@ -1,0 +1,320 @@
+namespace pulpcms.release
+
+priv fn make_site(mode: pulpcms.config.ReleaseMode, target: pulpcms.config.DeployTarget) -> pulpcms.config.SiteConfig {
+    pulpcms.config.SiteConfig {
+        id: "main",
+        title: "BorderSquirrel",
+        base_url: "https://bordersquirrel.example",
+        content_dir: "content",
+        output_dir: "dist",
+        assets_dir: "assets",
+        release_mode: mode,
+        deploy_target: target,
+        design_override: pulpcms.config.DesignOverride {},
+    }
+}
+
+priv fn make_gate_summary(
+    audit_passed: bool,
+    audit_cat: pulpcms.gate.GateCategory,
+    lh_score: u64,
+    slop_avg: u64,
+    slop_max: u64,
+) -> pulpcms.gate.SiteGateSummary {
+    let findings = Vec.new<pulpcms.gate.GateFinding>()
+    if !audit_passed {
+        pulpcms.gate.push_f(mut findings, audit_cat, .Error, "index.html", "gate-err", "quality floor violation")
+    }
+    let audit = pulpcms.gate.summarise_findings(move findings)
+    let lh_ok = lh_score >= 90
+    let lh = pulpcms.gate.LighthouseScores {
+        performance: lh_score, accessibility: lh_score, best_practices: lh_score, seo: lh_score,
+        composite: lh_score, cwv: pulpcms.gate.CwvEstimate { lcp_ms: 800, cls_milli: 0, inp_ms: 60 },
+        html_bytes: 1024, css_bytes: 512, js_bytes: 0, image_bytes: 0, total_bytes: 1536,
+        dom_elements: 32, images_missing_dims: 0, blocking_scripts: 0, passed: lh_ok, findings: Vec.new(),
+    }
+    let slop = pulpcms.gate.SlopReport {
+        avg_score: slop_avg, peak_score: slop_avg, sentence_count: 1, word_count: 10,
+        hotspots: Vec.new(), sentences: Vec.new(), passed: slop_avg <= slop_max, threshold: slop_max,
+    }
+    pulpcms.gate.SiteGateSummary { passed: audit.passed && lh.passed && slop.passed, audit, lighthouse: lh, slop }
+}
+
+priv fn ok_output() -> std.sys.Output {
+    std.sys.Output { status: .Code { code: 0 }, stdout: "deployed", stderr: "" }
+}
+
+priv fn fail_output() -> std.sys.Output {
+    std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "auth error" }
+}
+
+test "enforces hard quality floor identically in both Approval and Yolo modes" {
+    let gates = pulpcms.config.GatesConfig { a11y: true, seo: true, lighthouse_min: 90, slop_max: 20 }
+    let pass_sum = make_gate_summary(true, .A11y, 96, 8, 20)
+    let pass_check = check_quality_floor(gates, pass_sum)
+    assert(pass_check.passed)
+
+    let approval_rec = evaluate_release_state(make_site(.Approval, .CloudflarePages), "rel-001", pass_check, "abc123", "2026-12-30T01:00:00Z")?
+    assert(approval_rec.status == "pending_approval")
+    assert(approval_rec.mode == "approval")
+    assert(approval_rec.gate_passed)
+
+    let yolo_rec = evaluate_release_state(make_site(.Yolo, .CloudflarePages), "rel-002", pass_check, "abc123", "2026-12-30T01:00:00Z")?
+    assert(yolo_rec.status == "approved")
+    assert(yolo_rec.mode == "yolo")
+    assert(yolo_rec.decided_by == "yolo-policy")
+
+    let fail_a11y = check_quality_floor(gates, make_gate_summary(false, .A11y, 96, 5, 20))
+    assert(!fail_a11y.passed && !fail_a11y.a11y_ok)
+    let blocked_yolo_a11y = evaluate_release_state(make_site(.Yolo, .CloudflarePages), "rel-003", fail_a11y, "", "2026-12-30T01:00:00Z")?
+    assert(blocked_yolo_a11y.status == "blocked_by_gate")
+    assert(!blocked_yolo_a11y.gate_passed)
+
+    let fail_seo = check_quality_floor(gates, make_gate_summary(false, .Seo, 96, 5, 20))
+    assert(!fail_seo.passed && !fail_seo.seo_ok)
+    let fail_lh = check_quality_floor(gates, make_gate_summary(true, .A11y, 75, 5, 20))
+    assert(!fail_lh.passed && fail_lh.lighthouse_score == 75)
+    let fail_slop = check_quality_floor(gates, make_gate_summary(true, .A11y, 96, 45, 20))
+    assert(!fail_slop.passed && fail_slop.slop_score == 45)
+
+    let blocked_approval = evaluate_release_state(make_site(.Approval, .GitHubPages), "rel-004", fail_slop, "", "2026-12-30T01:00:00Z")?
+    assert(blocked_approval.status == "blocked_by_gate")
+
+    let e_approve_blocked = try {
+        let _ = apply_approval_decision(blocked_yolo_a11y, ApprovalDecision { approved: true, actor: "dave" })?
+        ReleaseError.NotFound { release_id: "none" }
+    } catch { e => e }
+    assert(match e_approve_blocked { .GateFailed { .. } => true, _ => false })
+
+    let e_publish_pending = try {
+        let _ = mark_published(approval_rec, "https://bordersquirrel.example")?
+        ReleaseError.NotFound { release_id: "none" }
+    } catch { e => e }
+    assert(e_publish_pending == ReleaseError.ApprovalRequired { site_id: "main", release_id: "rel-001" })
+}
+
+test "persists release state and handles pulpcms release approve and reject CLI" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let gates = pulpcms.config.GatesConfig {}
+        let pass_check = check_quality_floor(gates, make_gate_summary(true, .A11y, 95, 10, 20))
+        let fail_check = check_quality_floor(gates, make_gate_summary(true, .A11y, 80, 10, 20))
+
+        let pending = evaluate_release_state(make_site(.Approval, .CloudflarePages), "rel-approve", pass_check, "deadbeef", "2026-12-30T02:00:00Z")?
+        let staged = mark_staged_preview(pending, "https://pr-42-bordersquirrel.workers.dev")?
+        assert(staged.status == "staged_preview")
+        let saved_path = save_release_record(RELEASE_STATE_DIR, staged)?
+        assert(saved_path == ".pulpcms/releases/rel-approve.json")
+
+        let rc_ok = run_release_command(["approve", "--id", "rel-approve", "--by", "alice", "--note", "LGTM", "--at", "2026-12-30T03:00:00Z"])
+        assert(rc_ok == 0)
+        let after_ok = load_release_record(RELEASE_STATE_DIR, "rel-approve")?
+        assert(after_ok.status == "approved")
+        assert(after_ok.decided_by == "alice")
+        assert(after_ok.decision_note == "LGTM")
+
+        let published = mark_published(after_ok, "https://bordersquirrel.workers.dev")?
+        assert(published.status == "published")
+
+        let pending_rej = evaluate_release_state(make_site(.Approval, .CloudflarePages), "rel-reject", pass_check, "", "2026-12-30T02:00:00Z")?
+        let _ = save_release_record(RELEASE_STATE_DIR, pending_rej)?
+        let rc_rej = run_release_command(["reject", "--id", "rel-reject", "--by", "bob", "--note", "copy tweak"])
+        assert(rc_rej == 0)
+        let after_rej = load_release_record(RELEASE_STATE_DIR, "rel-reject")?
+        assert(after_rej.status == "rejected")
+
+        let e_reapprove = try {
+            let _ = apply_approval_decision(after_rej, ApprovalDecision { approved: true, actor: "alice" })?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(e_reapprove == ReleaseError.InvalidTransition { from: "rejected", to: "approved" })
+
+        let blocked = evaluate_release_state(make_site(.Approval, .CloudflarePages), "rel-blocked", fail_check, "", "2026-12-30T02:00:00Z")?
+        let _ = save_release_record(RELEASE_STATE_DIR, blocked)?
+        let rc_blocked = run_release_command(["approve", "--id", "rel-blocked", "--by", "alice"])
+        assert(rc_blocked == 1)
+        assert(run_release_command(["invalid"]) == 2)
+    }
+}
+
+test "deploys Cloudflare Workers Static Assets via Wrangler and MCP with staging previews" {
+    provide { std.sys.Env.Test } {
+        let gates = pulpcms.config.GatesConfig {}
+        let pass_check = check_quality_floor(gates, make_gate_summary(true, .A11y, 98, 4, 20))
+        let fail_check = check_quality_floor(gates, make_gate_summary(true, .A11y, 70, 4, 20))
+        let pending = evaluate_release_state(make_site(.Approval, .CloudflarePages), "cf-rel-1", pass_check, "sha1", "2026-12-30T04:00:00Z")?
+        let approved = apply_approval_decision(pending, ApprovalDecision { approved: true, actor: "alice" })?
+        let blocked = evaluate_release_state(make_site(.Yolo, .CloudflarePages), "cf-rel-bad", fail_check, "sha2", "2026-12-30T04:00:00Z")?
+
+        let cfg = CloudflareConfig {
+            account_id: "acct-01",
+            project_name: "bordersquirrel-web",
+            output_dir: "dist",
+            preview_branch: "feat/hero-refresh",
+            transport: .Wrangler,
+        }
+        let wrangler = render_wrangler_config(cfg)?
+        assert(wrangler.path == "wrangler.toml")
+        assert(wrangler.content.contains("[assets]"))
+        assert(wrangler.content.contains("binding = \"ASSETS\""))
+        assert(wrangler.content.contains("not_found_handling = \"404-page\""))
+
+        let e_no_tok = try {
+            let _ = deploy_cloudflare_with(approved, cfg, false, |_| .Ok(ok_output()))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(e_no_tok == ReleaseError.MissingCredentials { env_var: "CLOUDFLARE_API_TOKEN" })
+
+        std.sys.Env.TestControl.set("CLOUDFLARE_API_TOKEN", "test-cf-token")
+        let preview_res = deploy_cloudflare_with(pending, cfg, true, |cmd| {
+            assert(cmd.program == "wrangler")
+            assert(cmd.args[0] == "versions")
+            assert(cmd.args[1] == "upload")
+            .Ok(ok_output())
+        })?
+        assert(preview_res.preview)
+        assert(preview_res.deploy_url == "https://feat-hero-refresh-bordersquirrel-web.workers.dev")
+        assert(!preview_res.payload_json.is_empty())
+        assert(!preview_res.payload_json.contains("test-cf-token"))
+
+        let e_prod_pending = try {
+            let _ = deploy_cloudflare_with(pending, cfg, false, |_| .Ok(ok_output()))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(e_prod_pending == ReleaseError.ApprovalRequired { site_id: "main", release_id: "cf-rel-1" })
+
+        let prod_res = deploy_cloudflare_with(approved, cfg, false, |cmd| {
+            assert(cmd.args[0] == "deploy")
+            assert(cmd.args[1] == "--assets")
+            .Ok(ok_output())
+        })?
+        assert(!prod_res.preview)
+        assert(prod_res.deploy_url == "https://bordersquirrel-web.workers.dev")
+
+        let e_nonzero = try {
+            let _ = deploy_cloudflare_with(approved, cfg, false, |_| .Ok(fail_output()))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(match e_nonzero { .DeployFailed { target: "cloudflare_pages", .. } => true, _ => false })
+
+        let e_blocked = try {
+            let _ = deploy_cloudflare_with(blocked, cfg, true, |_| .Ok(ok_output()))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(match e_blocked { .GateFailed { .. } => true, _ => false })
+
+        let mcp_cfg = CloudflareConfig {
+            account_id: "acct-01",
+            project_name: "bordersquirrel-web",
+            output_dir: "dist",
+            transport: .Mcp,
+        }
+        let mcp_res = deploy_cloudflare_with(approved, mcp_cfg, false, |_| .Err(.DeployFailed { target: "x", message: "unused" }))?
+        assert(mcp_res.transport == .Mcp)
+        assert(mcp_res.payload_json.contains("\"project_name\": \"bordersquirrel-web\""))
+        assert(mcp_res.payload_json.contains("\"release_id\": \"cf-rel-1\""))
+
+        let bad_cfg = CloudflareConfig { project_name: "../escape", output_dir: "../dist" }
+        let e_bad = try { let _ = validate_cloudflare_config(bad_cfg)?; ReleaseError.NotFound { release_id: "none" } } catch { e => e }
+        assert(match e_bad { .InvalidInput { field: "project_name", .. } => true, _ => false })
+    }
+}
+
+test "generates GitHub Pages workflow with previews and validates payloads safely" {
+    provide { std.sys.MemFs } {
+        let cfg = GitHubPagesConfig {
+            owner: "BorderSquirrel",
+            repo: "pulpcms-site",
+            output_dir: "dist",
+            branch: "main",
+            custom_domain: "docs.bordersquirrel.example",
+            enable_preview_pr: true,
+            release_mode: .Approval,
+        }
+        let generated = write_github_pages_workflow(cfg)?
+        assert(generated.path == ".github/workflows/pulpcms-pages.yml")
+        assert(generated.nojekyll_required)
+        assert(generated.cname_content == "docs.bordersquirrel.example\n")
+        assert(generated.content.contains("actions/upload-pages-artifact@v3"))
+        assert(generated.content.contains("actions/deploy-pages@v4"))
+        assert(generated.content.contains("pulpcms gate"))
+        assert(generated.content.contains("preview:"))
+        assert(generated.content.contains("pages: write"))
+        assert(std.sys.Fs.read_text(GITHUB_PAGES_WORKFLOW_PATH)? == generated.content)
+        assert(std.sys.Fs.read_text("dist/CNAME")? == "docs.bordersquirrel.example\n")
+
+        let gates = pulpcms.config.GatesConfig {}
+        let pass_check = check_quality_floor(gates, make_gate_summary(true, .A11y, 94, 6, 20))
+        let pending = evaluate_release_state(make_site(.Approval, .GitHubPages), "gh-rel-1", pass_check, "", "2026-12-30T05:00:00Z")?
+        let preview_payload = build_github_pages_payload(pending, cfg, true, 17)?
+        assert(preview_payload.preview)
+        assert(preview_payload.deploy_url == "https://bordersquirrel.github.io/pulpcms-site/previews/pr-17/")
+        assert(preview_payload.payload_json.contains("\"pr_number\": 17"))
+
+        let e_prod = try {
+            let _ = build_github_pages_payload(pending, cfg, false, 0)?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(e_prod == ReleaseError.ApprovalRequired { site_id: "main", release_id: "gh-rel-1" })
+
+        let approved = apply_approval_decision(pending, ApprovalDecision { approved: true, actor: "alice" })?
+        let prod_payload = build_github_pages_payload(approved, cfg, false, 0)?
+        assert(prod_payload.deploy_url == "https://docs.bordersquirrel.example")
+        assert(prod_payload.payload_json.contains("\"nojekyll\": true"))
+
+        let bad_target_rec = evaluate_release_state(make_site(.Yolo, .CloudflarePages), "cf-wrong", pass_check, "", "2026-12-30T05:00:00Z")?
+        let e_mismatch = try {
+            let _ = build_github_pages_payload(bad_target_rec, cfg, false, 0)?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(e_mismatch == ReleaseError.TargetMismatch { site_id: "main", expected: "github_pages", actual: "cloudflare_pages" })
+
+        let inject_cfg = GitHubPagesConfig { owner: "org", repo: "site", branch: "main\n- run: evil" }
+        let e_inject = try {
+            let _ = render_github_pages_workflow(inject_cfg)?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(match e_inject { .InvalidInput { field: "branch", .. } => true, _ => false })
+
+        std.sys.Fs.make_dir_all("elsewhere")?
+        std.sys.Fs.symlink("elsewhere", ".pulpcms")?
+        let e_sym = try {
+            let _ = save_release_record(RELEASE_STATE_DIR, approved)?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(e_sym == ReleaseError.SymlinkRefused { path: ".pulpcms" })
+    }
+}
+
+test "regression: serialisation fails closed instead of emitting empty payload_json" {
+    let invalid_bytes = [255u8, 254u8]
+    let e_slice = try {
+        let _ = serialise_bytes_checked(invalid_bytes)?
+        ReleaseError.NotFound { release_id: "none" }
+    } catch { e => e }
+    assert(match e_slice { .SerialiseError { .. } => true, _ => false })
+
+    let bad_buf = std.bytes.Bytes.new()
+    bad_buf.push_byte(123)
+    bad_buf.push_byte(255)
+    let e_json = try {
+        let _ = serialise_json_checked(bad_buf)?
+        ReleaseError.NotFound { release_id: "none" }
+    } catch { e => e }
+    assert(match e_json { .SerialiseError { .. } => true, _ => false })
+
+    let cf_cfg = CloudflareConfig { project_name: "pulp-demo", output_dir: "dist", transport: .Mcp }
+    let cf_mcp = build_cloudflare_mcp_payload(cf_cfg, false, "rel-ser-1")?
+    assert(!cf_mcp.payload_json.is_empty())
+    assert(cf_mcp.payload_json.starts_with("{") && cf_mcp.payload_json.ends_with("}"))
+
+    let gates = pulpcms.config.GatesConfig {}
+    let pass_check = check_quality_floor(gates, make_gate_summary(true, .A11y, 95, 5, 20))
+    let gh_rec = evaluate_release_state(make_site(.Yolo, .GitHubPages), "rel-ser-2", pass_check, "", "2026-12-30T06:00:00Z")?
+    let gh_cfg = GitHubPagesConfig { owner: "org", repo: "site" }
+    let gh_payload = build_github_pages_payload(gh_rec, gh_cfg, false, 0)?
+    assert(!gh_payload.payload_json.is_empty())
+    assert(gh_payload.payload_json.starts_with("{") && gh_payload.payload_json.ends_with("}"))
+
+    let decoded = decode_release_record(encode_release_record(gh_rec)?)?
+    assert(decoded == gh_rec)
+}

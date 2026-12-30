@@ -1,0 +1,304 @@
+namespace pulpcms.release
+
+/// Default workflow path emitted for GitHub Pages deployments.
+pub const GITHUB_PAGES_WORKFLOW_PATH: str = ".github/workflows/pulpcms-pages.yml"
+
+/// Configuration for generating a GitHub Pages workflow and release payload.
+@derive(Eq, Show)
+pub struct GitHubPagesConfig {
+    owner: str,
+    repo: str,
+    output_dir: str = "dist",
+    branch: str = "main",
+    environment_name: str = "github-pages",
+    preview_environment: str = "github-pages-preview",
+    enable_preview_pr: bool = true,
+    custom_domain: str = "",
+    workflow_path: str = ".github/workflows/pulpcms-pages.yml",
+    config_path: str = "pulp.toml",
+    site_id: str = "",
+    release_mode: pulpcms.config.ReleaseMode = .Approval,
+}
+
+/// Generated GitHub Pages workflow artefact bundle.
+@derive(Eq, Show)
+pub struct GeneratedWorkflow {
+    path: str,
+    content: str,
+    cname_content: str,
+    nojekyll_required: bool,
+}
+
+/// Structured GitHub Pages release payload with fail-closed serialised `payload_json`.
+@derive(Eq, Show)
+pub struct GitHubPagesPayload {
+    repository: str,
+    workflow_path: str,
+    environment_name: str,
+    branch: str,
+    preview: bool,
+    deploy_url: str,
+    payload_json: str,
+}
+
+priv fn is_safe_gh_segment(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 100 || raw.starts_with(".") || raw.ends_with(".") { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok { return false }
+    }
+    !raw.contains("..")
+}
+
+priv fn is_safe_gh_ref(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 80 || raw.byte(0) == 45 || raw.contains("..") || has_control_byte(raw) {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 47 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_domain(domain: str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || domain.contains("..") || has_control_byte(domain) {
+        return false
+    }
+    if domain.starts_with(".") || domain.ends_with(".") || domain.starts_with("-") || domain.ends_with("-") {
+        return false
+    }
+    if !domain.contains(".") { return false }
+    for i in 0..domain.len() {
+        let b = domain.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 45 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates GitHub Pages configuration, failing closed on path traversal or YAML/shell injection hazards.
+pub fn validate_github_pages_config(cfg: GitHubPagesConfig) fails { ReleaseError } {
+    if !is_safe_gh_segment(cfg.owner) {
+        fail .InvalidInput { field: "owner", value: cfg.owner.clone() }
+    }
+    if !is_safe_gh_segment(cfg.repo) {
+        fail .InvalidInput { field: "repo", value: cfg.repo.clone() }
+    }
+    require_safe_release_path(cfg.output_dir)?
+    require_safe_release_path(cfg.workflow_path)?
+    require_safe_release_path(cfg.config_path)?
+    if !cfg.workflow_path.ends_with(".yml") && !cfg.workflow_path.ends_with(".yaml") {
+        fail .InvalidInput { field: "workflow_path", value: cfg.workflow_path.clone() }
+    }
+    if !is_safe_gh_ref(cfg.branch) {
+        fail .InvalidInput { field: "branch", value: cfg.branch.clone() }
+    }
+    if !is_valid_identifier(cfg.environment_name) {
+        fail .InvalidInput { field: "environment_name", value: cfg.environment_name.clone() }
+    }
+    if !is_valid_identifier(cfg.preview_environment) {
+        fail .InvalidInput { field: "preview_environment", value: cfg.preview_environment.clone() }
+    }
+    if !cfg.site_id.is_empty() && !is_valid_identifier(cfg.site_id) {
+        fail .InvalidInput { field: "site_id", value: cfg.site_id.clone() }
+    }
+    if !cfg.custom_domain.is_empty() && !is_valid_domain(cfg.custom_domain) {
+        fail .InvalidInput { field: "custom_domain", value: cfg.custom_domain.clone() }
+    }
+}
+
+/// Escapes a validated single-line value as a double-quoted YAML scalar.
+pub fn yaml_quote(value: str) -> str fails { ReleaseError } {
+    if has_control_byte(value) {
+        fail .InvalidInput { field: "yaml_scalar", value: value.clone() }
+    }
+    "\"${escape_double_quoted(value)}\""
+}
+
+/// Computes the canonical HTTPS URL for a GitHub Pages production deployment or PR staging preview.
+pub fn compute_github_pages_url(
+    cfg: GitHubPagesConfig,
+    preview: bool,
+    pr_number: u64,
+) -> str fails { ReleaseError } {
+    validate_github_pages_config(cfg)?
+    if preview && pr_number == 0 {
+        fail .InvalidInput { field: "pr_number", value: "0" }
+    }
+    if !preview && !cfg.custom_domain.is_empty() {
+        return "https://${std.text.ascii_lower_str(cfg.custom_domain)}"
+    }
+    let owner_low = std.text.ascii_lower_str(cfg.owner)
+    let repo_low = std.text.ascii_lower_str(cfg.repo)
+    let is_user_site = repo_low == "${owner_low}.github.io"
+    let base = if is_user_site {
+        "https://${owner_low}.github.io/"
+    } else {
+        "https://${owner_low}.github.io/${cfg.repo}/"
+    }
+    if preview { "${base}previews/pr-${pr_number}/" } else { base }
+}
+
+priv fn push_build_job(mut out: std.text.Builder, cfg: GitHubPagesConfig) fails { ReleaseError } {
+    let q_config = yaml_quote(cfg.config_path)?
+    let q_output = yaml_quote(cfg.output_dir)?
+    let site_flag = if cfg.site_id.is_empty() { "" } else { " --site ${cfg.site_id}" }
+    let cname_step = if cfg.custom_domain.is_empty() {
+        ""
+    } else {
+        "          printf '%s\\n' \"${cfg.custom_domain}\" > \"${cfg.output_dir}/CNAME\"\n"
+    }
+    out.push_line("  build:")
+    out.push_line("    runs-on: ubuntu-latest")
+    out.push_line("    steps:")
+    out.push_line("      - name: Checkout repository")
+    out.push_line("        uses: actions/checkout@v4")
+    out.push_line("        with:")
+    out.push_line("          persist-credentials: false")
+    out.push_line("      - name: Build static site")
+    out.push_line("        run: pulpcms build --config ${q_config}${site_flag}")
+    out.push_line("      - name: Enforce hard quality gate")
+    out.push_line("        run: pulpcms gate --config ${q_config}${site_flag}")
+    out.push_line("      - name: Prepare Pages markers")
+    out.push_line("        run: |")
+    out.push_line("          touch \"${cfg.output_dir}/.nojekyll\"")
+    if !cname_step.is_empty() { out.push_str(cname_step) }
+    out.push_line("      - name: Upload Pages artefact")
+    out.push_line("        uses: actions/upload-pages-artifact@v3")
+    out.push_line("        with:")
+    out.push_line("          path: ${q_output}")
+}
+
+priv fn push_preview_and_deploy_jobs(mut out: std.text.Builder, cfg: GitHubPagesConfig) fails { ReleaseError } {
+    let q_env = yaml_quote(cfg.environment_name)?
+    let q_preview_env = yaml_quote(cfg.preview_environment)?
+    let dollar = "$"
+    if cfg.enable_preview_pr {
+        out.push_line("")
+        out.push_line("  preview:")
+        out.push_line("    if: github.event_name == 'pull_request'")
+        out.push_line("    needs: build")
+        out.push_line("    runs-on: ubuntu-latest")
+        out.push_line("    environment:")
+        out.push_line("      name: ${q_preview_env}")
+        out.push_line("    steps:")
+        out.push_line("      - name: Publish staging preview metadata")
+        out.push_line("        run: echo \"Staging preview ready for PR #${dollar}{{ github.event.pull_request.number }}\"")
+    }
+    out.push_line("")
+    out.push_line("  deploy:")
+    out.push_line("    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'")
+    out.push_line("    needs: build")
+    out.push_line("    runs-on: ubuntu-latest")
+    out.push_line("    environment:")
+    out.push_line("      name: ${q_env}")
+    out.push_line("      url: ${dollar}{{ steps.deployment.outputs.page_url }}")
+    if cfg.release_mode == pulpcms.config.ReleaseMode.Approval {
+        out.push_line("    # Approval mode: configure required reviewers on this GitHub Environment.")
+    } else {
+        out.push_line("    # YOLO mode: auto-deploys once the mandatory quality gate job succeeds.")
+    }
+    out.push_line("    steps:")
+    out.push_line("      - name: Deploy to GitHub Pages")
+    out.push_line("        id: deployment")
+    out.push_line("        uses: actions/deploy-pages@v4")
+}
+
+/// Renders a minimal-permission `.github/workflows/pulpcms-pages.yml` enforcing the hard quality floor.
+pub fn render_github_pages_workflow(cfg: GitHubPagesConfig) -> str fails { ReleaseError } {
+    validate_github_pages_config(cfg)?
+    let q_branch = yaml_quote(cfg.branch)?
+    let out = std.text.Builder.new()
+    out.push_line("# Generated by PulpCMS — do not commit credentials into this workflow.")
+    out.push_line("name: PulpCMS GitHub Pages")
+    out.push_line("")
+    out.push_line("on:")
+    out.push_line("  push:")
+    out.push_line("    branches:")
+    out.push_line("      - ${q_branch}")
+    if cfg.enable_preview_pr {
+        out.push_line("  pull_request:")
+        out.push_line("    branches:")
+        out.push_line("      - ${q_branch}")
+    }
+    out.push_line("  workflow_dispatch:")
+    out.push_line("")
+    out.push_line("permissions:")
+    out.push_line("  contents: read")
+    out.push_line("  pages: write")
+    out.push_line("  id-token: write")
+    out.push_line("")
+    out.push_line("concurrency:")
+    out.push_line("  group: \"pages\"")
+    out.push_line("  cancel-in-progress: false")
+    out.push_line("")
+    out.push_line("jobs:")
+    push_build_job(mut out, cfg)?
+    push_preview_and_deploy_jobs(mut out, cfg)?
+    out.finish()
+}
+
+/// Writes the generated GitHub Pages workflow (and optional `CNAME`) while refusing symlink chains.
+pub fn write_github_pages_workflow(cfg: GitHubPagesConfig) -> GeneratedWorkflow needs { std.sys.Fs } fails { ReleaseError } {
+    let content = render_github_pages_workflow(cfg)?
+    write_safe_release_text(cfg.workflow_path, content)?
+    let cname_content = if cfg.custom_domain.is_empty() {
+        ""
+    } else {
+        "${std.text.ascii_lower_str(cfg.custom_domain)}\n"
+    }
+    if !cname_content.is_empty() {
+        let cname_path = pulpcms.media.join_media_path(cfg.output_dir, "CNAME")
+        write_safe_release_text(cname_path, cname_content)?
+    }
+    GeneratedWorkflow {
+        path: cfg.workflow_path.clone(),
+        content,
+        cname_content,
+        nojekyll_required: true,
+    }
+}
+
+/// Builds a GitHub Pages release payload after enforcing quality gates, target matching, and approval.
+/// Propagates UTF-8 serialisation errors with `?` instead of emitting an empty `payload_json`.
+pub fn build_github_pages_payload(
+    record: ReleaseRecord,
+    cfg: GitHubPagesConfig,
+    preview: bool,
+    pr_number: u64,
+) -> GitHubPagesPayload fails { ReleaseError } {
+    assert_deployable(record, "github_pages", preview)?
+    validate_github_pages_config(cfg)?
+    let env_name = if preview { cfg.preview_environment.clone() } else { cfg.environment_name.clone() }
+    let deploy_url = compute_github_pages_url(cfg, preview, pr_number)?
+    let repository = "${cfg.owner}/${cfg.repo}"
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "release_id", record.release_id, false)
+    pulpcms.media.push_json_field(mut out, "repository", repository, true)
+    pulpcms.media.push_json_field(mut out, "workflow_path", cfg.workflow_path, true)
+    pulpcms.media.push_json_field(mut out, "environment", env_name, true)
+    pulpcms.media.push_json_field(mut out, "branch", cfg.branch, true)
+    pulpcms.media.push_json_field(mut out, "output_dir", cfg.output_dir, true)
+    push_json_bool(mut out, "preview", preview, true)
+    pulpcms.media.push_json_u64(mut out, "pr_number", pr_number, true)
+    pulpcms.media.push_json_field(mut out, "deploy_url", deploy_url, true)
+    push_json_bool(mut out, "nojekyll", true, true)
+    out.push_str("}")
+    let payload_json = serialise_json_checked(out)?
+    GitHubPagesPayload {
+        repository,
+        workflow_path: cfg.workflow_path.clone(),
+        environment_name: env_name,
+        branch: cfg.branch.clone(),
+        preview,
+        deploy_url,
+        payload_json,
+    }
+}

@@ -1,0 +1,342 @@
+namespace pulpcms.release
+
+/// Deployment transport for Cloudflare Workers Static Assets.
+@derive(Copy, Eq, Show)
+pub enum CloudflareTransport { Wrangler, Mcp }
+
+/// Configuration for deploying static artefacts to Cloudflare Workers Static Assets.
+@derive(Eq, Show)
+pub struct CloudflareConfig {
+    account_id: str = "",
+    project_name: str,
+    output_dir: str = "dist",
+    compatibility_date: str = "2026-01-01",
+    production_branch: str = "main",
+    preview_branch: str = "",
+    transport: CloudflareTransport = .Wrangler,
+    api_token_env: str = "CLOUDFLARE_API_TOKEN",
+    account_id_env: str = "CLOUDFLARE_ACCOUNT_ID",
+    mcp_tool_name: str = "cloudflare.workers_assets.deploy",
+    wrangler_bin: str = "wrangler",
+}
+
+/// Generated `wrangler.toml` file targeting Cloudflare Workers Static Assets.
+@derive(Eq, Show)
+pub struct WranglerConfigFile {
+    path: str,
+    content: str,
+}
+
+/// Structured MCP deployment request envelope with fail-closed serialised `payload_json`.
+@derive(Eq, Show)
+pub struct CloudflareMcpPayload {
+    tool_name: str,
+    account_id: str,
+    project_name: str,
+    output_dir: str,
+    branch: str,
+    preview: bool,
+    payload_json: str,
+}
+
+/// Outcome returned after preparing or executing a Cloudflare Workers Static Assets deploy.
+@derive(Eq, Show)
+pub struct CloudflareDeployResult {
+    transport: CloudflareTransport,
+    project_name: str,
+    branch: str,
+    preview: bool,
+    deploy_url: str,
+    payload_json: str,
+    command_args: Vec<str>,
+}
+
+priv fn is_ascii_digit_cf(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn is_valid_compat_date(raw: str) -> bool {
+    if raw.len() != 10 || raw.byte(4) != 45 || raw.byte(7) != 45 { return false }
+    for idx in [0u64, 1, 2, 3, 5, 6, 8, 9] {
+        if !is_ascii_digit_cf(raw.byte(idx)) { return false }
+    }
+    true
+}
+
+priv fn is_safe_branch_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 80 || raw.byte(0) == 45 || raw.contains("..") { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || is_ascii_digit_cf(b) || b == 45 || b == 95 || b == 47 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_env_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 64 { return false }
+    let first = raw.byte(0)
+    if !((first >= 65 && first <= 90) || first == 95) { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !((b >= 65 && b <= 90) || is_ascii_digit_cf(b) || b == 95) { return false }
+    }
+    true
+}
+
+priv fn is_safe_bin_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 128 || raw.byte(0) == 45 || raw.contains("..") || has_control_byte(raw) {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 32 || b == 92 || b == 59 || b == 124 || b == 38 || b == 36 || b == 96 { return false }
+    }
+    true
+}
+
+priv fn sanitise_preview_label(branch: str) -> str {
+    let low = std.text.ascii_lower_str(branch)
+    let out = std.text.Builder.new()
+    let prev_dash = true
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let is_alnum = (b >= 97 && b <= 122) || is_ascii_digit_cf(b)
+        if is_alnum {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && out.len() < 40 {
+            out.push_byte(45)
+            prev_dash = true
+        }
+        if out.len() >= 40 { break }
+    }
+    let raw = out.finish()
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 45 { end = end - 1 }
+    if end == 0 { return "preview" }
+    try { std.text.from_utf8_slice(raw[0..end])? } catch { _ => "preview" }
+}
+
+priv fn effective_branch(cfg: CloudflareConfig, preview: bool) -> str {
+    if preview {
+        if cfg.preview_branch.is_empty() { "preview" } else { cfg.preview_branch.clone() }
+    } else {
+        if cfg.production_branch.is_empty() { "main" } else { cfg.production_branch.clone() }
+    }
+}
+
+/// Validates Cloudflare Workers Static Assets configuration, failing closed on unsafe values.
+pub fn validate_cloudflare_config(cfg: CloudflareConfig) fails { ReleaseError } {
+    if !is_valid_identifier(cfg.project_name) {
+        fail .InvalidInput { field: "project_name", value: cfg.project_name.clone() }
+    }
+    require_safe_release_path(cfg.output_dir)?
+    if !is_valid_compat_date(cfg.compatibility_date) {
+        fail .InvalidInput { field: "compatibility_date", value: cfg.compatibility_date.clone() }
+    }
+    if !is_safe_branch_name(cfg.production_branch) {
+        fail .InvalidInput { field: "production_branch", value: cfg.production_branch.clone() }
+    }
+    if !cfg.preview_branch.is_empty() && !is_safe_branch_name(cfg.preview_branch) {
+        fail .InvalidInput { field: "preview_branch", value: cfg.preview_branch.clone() }
+    }
+    if !cfg.account_id.is_empty() && !is_valid_identifier(cfg.account_id) {
+        fail .InvalidInput { field: "account_id", value: cfg.account_id.clone() }
+    }
+    if !is_safe_env_name(cfg.api_token_env) {
+        fail .InvalidInput { field: "api_token_env", value: cfg.api_token_env.clone() }
+    }
+    if !is_safe_env_name(cfg.account_id_env) {
+        fail .InvalidInput { field: "account_id_env", value: cfg.account_id_env.clone() }
+    }
+    if !is_safe_bin_name(cfg.wrangler_bin) {
+        fail .InvalidInput { field: "wrangler_bin", value: cfg.wrangler_bin.clone() }
+    }
+    require_safe_token("mcp_tool_name", cfg.mcp_tool_name)?
+}
+
+/// Computes the deterministic HTTPS URL for a Cloudflare Workers Static Assets deployment or preview.
+pub fn compute_cloudflare_url(project_name: str, branch: str, preview: bool) -> str fails { ReleaseError } {
+    if !is_valid_identifier(project_name) {
+        fail .InvalidInput { field: "project_name", value: project_name.clone() }
+    }
+    if !is_safe_branch_name(branch) {
+        fail .InvalidInput { field: "branch", value: branch.clone() }
+    }
+    if preview {
+        "https://${sanitise_preview_label(branch)}-${project_name}.workers.dev"
+    } else {
+        "https://${project_name}.workers.dev"
+    }
+}
+
+/// Generates a minimal `wrangler.toml` configured for Cloudflare Workers Static Assets.
+pub fn render_wrangler_config(cfg: CloudflareConfig) -> WranglerConfigFile fails { ReleaseError } {
+    validate_cloudflare_config(cfg)?
+    let out = std.text.Builder.new()
+    out.push_line("name = \"${escape_double_quoted(cfg.project_name)}\"")
+    out.push_line("compatibility_date = \"${escape_double_quoted(cfg.compatibility_date)}\"")
+    out.push_line("workers_dev = true")
+    out.push_line("")
+    out.push_line("[assets]")
+    out.push_line("directory = \"./${escape_double_quoted(cfg.output_dir)}\"")
+    out.push_line("binding = \"ASSETS\"")
+    out.push_line("html_handling = \"auto-trailing-slash\"")
+    out.push_line("not_found_handling = \"404-page\"")
+    WranglerConfigFile { path: "wrangler.toml", content: out.finish() }
+}
+
+/// Builds an argv vector (never a shell string) for `wrangler deploy` or staging `versions upload`.
+pub fn build_wrangler_deploy_args(cfg: CloudflareConfig, preview: bool) -> Vec<str> fails { ReleaseError } {
+    validate_cloudflare_config(cfg)?
+    let args = Vec.new<str>()
+    if preview {
+        args.push("versions")
+        args.push("upload")
+    } else {
+        args.push("deploy")
+    }
+    args.push("--assets")
+    args.push(cfg.output_dir.clone())
+    args.push("--name")
+    args.push(cfg.project_name.clone())
+    args.push("--compatibility-date")
+    args.push(cfg.compatibility_date.clone())
+    if preview {
+        args.push("--preview-alias")
+        args.push(sanitise_preview_label(effective_branch(cfg, true)))
+    }
+    args
+}
+
+/// Builds a Cloudflare MCP deployment payload without embedding credentials.
+/// Propagates UTF-8 serialisation errors with `?` instead of emitting an empty `payload_json`.
+pub fn build_cloudflare_mcp_payload(
+    cfg: CloudflareConfig,
+    preview: bool,
+    release_id: str,
+) -> CloudflareMcpPayload fails { ReleaseError } {
+    validate_cloudflare_config(cfg)?
+    if !is_valid_identifier(release_id) {
+        fail .InvalidInput { field: "release_id", value: release_id.clone() }
+    }
+    let branch = effective_branch(cfg, preview)
+    let url = compute_cloudflare_url(cfg.project_name, branch, preview)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "tool", cfg.mcp_tool_name, false)
+    pulpcms.media.push_json_field(mut out, "release_id", release_id, true)
+    pulpcms.media.push_json_field(mut out, "account_id", cfg.account_id, true)
+    pulpcms.media.push_json_field(mut out, "project_name", cfg.project_name, true)
+    pulpcms.media.push_json_field(mut out, "output_dir", cfg.output_dir, true)
+    pulpcms.media.push_json_field(mut out, "compatibility_date", cfg.compatibility_date, true)
+    pulpcms.media.push_json_field(mut out, "branch", branch, true)
+    push_json_bool(mut out, "preview", preview, true)
+    pulpcms.media.push_json_field(mut out, "not_found_handling", "404-page", true)
+    pulpcms.media.push_json_field(mut out, "deploy_url", url, true)
+    out.push_str("}")
+    let payload_json = serialise_json_checked(out)?
+    CloudflareMcpPayload {
+        tool_name: cfg.mcp_tool_name.clone(),
+        account_id: cfg.account_id.clone(),
+        project_name: cfg.project_name.clone(),
+        output_dir: cfg.output_dir.clone(),
+        branch,
+        preview,
+        payload_json,
+    }
+}
+
+/// Resolves required Cloudflare credentials from environment variables without storing secrets.
+pub fn resolve_cloudflare_env(cfg: CloudflareConfig) -> (str, str) needs { std.sys.Env } fails { ReleaseError } {
+    validate_cloudflare_config(cfg)?
+    let .Some(raw_token) = std.sys.Env.var(cfg.api_token_env) else {
+        fail .MissingCredentials { env_var: cfg.api_token_env.clone() }
+    }
+    let token = std.text.trim(raw_token)
+    if token.is_empty() || has_control_byte(token) {
+        fail .MissingCredentials { env_var: cfg.api_token_env.clone() }
+    }
+    let acct = if !cfg.account_id.is_empty() {
+        cfg.account_id.clone()
+    } else {
+        match std.sys.Env.var(cfg.account_id_env) {
+            .Some(v) => std.text.trim(v),
+            .None => "",
+        }
+    }
+    (token, acct)
+}
+
+priv fn build_wrangler_command(bin: str, args: [str], token: str, account_id: str) -> std.sys.Command {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env_list = Vec.new<str>()
+    env_list.push("CLOUDFLARE_API_TOKEN=${token}")
+    if !account_id.is_empty() { env_list.push("CLOUDFLARE_ACCOUNT_ID=${account_id}") }
+    cmd.env = .Some(env_list)
+    cmd
+}
+
+/// Deploys or stages a release on Cloudflare Workers Static Assets using the provided command runner seam.
+/// Enforces the hard quality floor, target check, and approval gate before running Wrangler or emitting MCP JSON.
+pub fn deploy_cloudflare_with(
+    record: ReleaseRecord,
+    cfg: CloudflareConfig,
+    preview: bool,
+    run_fn: |std.sys.Command| -> Result<std.sys.Output, ReleaseError>,
+) -> CloudflareDeployResult needs { std.sys.Env } fails { ReleaseError } {
+    assert_deployable(record, "cloudflare_pages", preview)?
+    validate_cloudflare_config(cfg)?
+    let branch = effective_branch(cfg, preview)
+    let deploy_url = compute_cloudflare_url(cfg.project_name, branch, preview)?
+    let mcp = build_cloudflare_mcp_payload(cfg, preview, record.release_id)?
+    if cfg.transport == CloudflareTransport.Mcp {
+        return CloudflareDeployResult {
+            transport: .Mcp,
+            project_name: cfg.project_name.clone(),
+            branch,
+            preview,
+            deploy_url,
+            payload_json: mcp.payload_json,
+            command_args: Vec.new(),
+        }
+    }
+    let (token, acct) = resolve_cloudflare_env(cfg)?
+    let args = build_wrangler_deploy_args(cfg, preview)?
+    let cmd = build_wrangler_command(cfg.wrangler_bin, args, token, acct)
+    let output = run_fn(cmd)?
+    match output.status {
+        .Code { code: 0 } => (),
+        .Code { code } => fail .DeployFailed {
+            target: "cloudflare_pages",
+            message: "wrangler exited with code ${code}: ${std.text.trim(output.stderr)}",
+        },
+        other => fail .DeployFailed {
+            target: "cloudflare_pages",
+            message: "wrangler terminated abnormally: ${other}",
+        },
+    }
+    CloudflareDeployResult {
+        transport: .Wrangler,
+        project_name: cfg.project_name.clone(),
+        branch,
+        preview,
+        deploy_url,
+        payload_json: mcp.payload_json,
+        command_args: args,
+    }
+}
+
+/// Live Cloudflare Workers Static Assets deployer using `std.sys.Process.run_status`.
+pub fn deploy_cloudflare_live(
+    record: ReleaseRecord,
+    cfg: CloudflareConfig,
+    preview: bool,
+) -> CloudflareDeployResult needs { std.sys.Env, std.sys.Process } fails { ReleaseError } {
+    deploy_cloudflare_with(record, cfg, preview, |cmd: std.sys.Command| {
+        try { .Ok(std.sys.Process.run_status(cmd)?) } catch {
+            e => .Err(.DeployFailed { target: "cloudflare_pages", message: "${e}" })
+        }
+    })?
+}
