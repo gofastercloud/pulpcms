@@ -1,0 +1,281 @@
+namespace pulpcms.gate
+
+fn has_rule(findings: [GateFinding], rule: str) -> bool {
+    for f in findings { if f.rule == rule { return true } }
+    false
+}
+
+fn gate_sample_manifest() -> str {
+    r#"
+[workspace]
+name = "gate-site"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+
+[design]
+palette = "indigo"
+font_body = "Inter, sans-serif"
+
+[sites.main]
+title = "Gate Test Site"
+base_url = "https://gatetest.example"
+deploy_target = "cloudflare_pages"
+"#
+}
+
+fn gate_sample_home_md() -> str {
+    r#"---
+title: Clear Static Publishing
+slug: index
+date: 2026-12-20
+status: published
+description: Deterministic publishing with zero runtime scripts.
+author: Alice Example
+og_image: hero.png
+locale: en-AU
+---
+# Clear Static Publishing
+
+Static pages stay fast, accessible, and easy to audit. Read the [guide](guide) next.
+"#
+}
+
+fn gate_sample_guide_md() -> str {
+    r#"---
+title: Publishing Guide
+slug: guide
+date: 2026-12-28
+status: published
+description: Concise guide for building and verifying pages.
+locale: en-AU
+---
+# Publishing Guide
+
+Write plain Markdown. Build once and ship deterministic HTML.
+"#
+}
+
+fn valid_headers_fixture() -> str {
+    "/*\n  Content-Security-Policy: default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=31536000; includeSubDomains\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  Permissions-Policy: camera=()\n  X-Frame-Options: DENY\n"
+}
+
+fn valid_security_txt_fixture() -> str {
+    "Contact: mailto:security@gatetest.example\nExpires: 2028-06-01T00:00:00Z\nCanonical: https://gatetest.example/.well-known/security.txt\n"
+}
+
+test "css contrast parser resolves hex, rgb, named colours, custom properties, and wcag aa/aaa levels" {
+    let vars = parse_css_custom_properties(":root { --ink: #0f172a; --paper: #ffffff; --muted: #777777; }")
+    let ink = parse_css_colour("var(--ink)", vars)
+    assert(ink == .Some(pulpcms.design.Rgb { r: 15, g: 23, b: 42 }))
+    assert(parse_css_colour("var(--missing, #000)", vars) == .Some(pulpcms.design.Rgb { r: 0, g: 0, b: 0 }))
+    assert(parse_css_colour("rgb(255, 255, 255)", vars) == .Some(pulpcms.design.Rgb { r: 255, g: 255, b: 255 }))
+    assert(parse_css_colour("rgba(100%, 0%, 0%, 1)", vars) == .Some(pulpcms.design.Rgb { r: 255, g: 0, b: 0 }))
+    assert(parse_css_colour("navy", vars) == .Some(pulpcms.design.Rgb { r: 0, g: 0, b: 128 }))
+    assert(parse_css_colour("transparent", vars) == .None)
+    assert(parse_css_colour("rgba(0, 0, 0, 0)", vars) == .None)
+
+    assert(classify_wcag_level(21.0, false) == WcagLevel.Aaa)
+    assert(classify_wcag_level(4.6, false) == WcagLevel.Aa)
+    assert(classify_wcag_level(3.5, false) == WcagLevel.AaLarge)
+    assert(classify_wcag_level(2.2, false) == WcagLevel.Fail)
+    assert(classify_wcag_level(3.2, true) == WcagLevel.Aa)
+    assert(classify_wcag_level(4.8, true) == WcagLevel.Aaa)
+
+    let css = r#"
+/* comment with fake { color: #fff; background: #fff; } */
+:root { --bg: #ffffff; --fg: #0f172a; --weak: #94a3b8; }
+body { color: var(--fg); background-color: var(--bg); }
+.bad { color: var(--weak); background-color: var(--bg); }
+.mid-large { color: #777777; background: white; font-size: 24px; }
+.mid-normal { color: #777777; background: white; font-size: 16px; }
+.aa-only { color: #595959; background: #ffffff; }
+"#
+    let aa_issues = audit_css_contrast("site.css", css, false)
+    assert(aa_issues.len() == 2)
+    assert(aa_issues[0].selector == ".bad")
+    assert(aa_issues[0].level == WcagLevel.Fail)
+    assert(aa_issues[1].selector == ".mid-normal")
+    assert(aa_issues[1].level == WcagLevel.AaLarge)
+
+    let aaa_issues = audit_css_contrast("site.css", css, true)
+    assert(aaa_issues.len() >= 3)
+
+    let html = "<html><head><style>:root{--a:#111;--b:#fff;} p{color:var(--a);background:var(--b);}</style></head></html>"
+    assert(audit_css_contrast("page.html", extract_inline_styles(html), false).is_empty())
+}
+
+test "html audit catches broken links, missing images, missing alt, unsafe schemes, seo gaps, and unsafe json-ld" {
+    let known = Set.new<str>()
+    let _ = known.insert("index.html")
+    let _ = known.insert("guide/index.html")
+    let _ = known.insert("hero.png")
+
+    let bad_html = r#"<!doctype html>
+<html>
+<head>
+  <title>Bad Page</title>
+  <script type="application/ld+json">{"@type":"Article","headline":"x</script><script>alert(1)"}</script>
+</head>
+<body>
+  <a href="/missing/">Broken</a>
+  <a href="javascript:alert(1)">BadJS</a>
+  <a href="../secret.txt">Traverse</a>
+  <a href="/guide/">Valid Guide</a>
+  <a href="https://example.org">External</a>
+  <img src="nope.png">
+  <img src="hero.png" alt="Hero">
+</body>
+</html>"#
+    let out = Vec.new<GateFinding>()
+    audit_html_page("index.html", bad_html, known, false, mut out)
+    assert(has_rule(out, "html-lang"))
+    assert(has_rule(out, "landmark-main"))
+    assert(has_rule(out, "heading-h1"))
+    assert(has_rule(out, "broken-link"))
+    assert(has_rule(out, "unsafe-uri-scheme"))
+    assert(has_rule(out, "unsafe-ref-path"))
+    assert(has_rule(out, "img-alt"))
+    assert(has_rule(out, "broken-image"))
+    assert(has_rule(out, "meta-description"))
+    assert(has_rule(out, "canonical"))
+    assert(has_rule(out, "opengraph"))
+    assert(has_rule(out, "twitter-card"))
+    assert(has_rule(out, "json-ld-invalid"))
+
+    let raw_script = "<!doctype html><html lang=\"en\"><head><meta name=\"description\" content=\"ok\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"t\"><meta property=\"og:description\" content=\"d\"><meta property=\"og:url\" content=\"https://a.example/\"><meta property=\"og:type\" content=\"website\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"t\"><meta name=\"twitter:description\" content=\"d\"><script type=\"application/ld+json\">{\"a\":\"<script>x\"}</script></head><body><main><h1>Hi</h1></main></body></html>"
+    let rs_out = Vec.new<GateFinding>()
+    audit_html_page("index.html", raw_script, known, false, mut rs_out)
+    assert(has_rule(rs_out, "json-ld-unescaped"))
+
+    let raw_sep = "<!doctype html><html lang=\"en\"><head><meta name=\"description\" content=\"ok\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"t\"><meta property=\"og:description\" content=\"d\"><meta property=\"og:url\" content=\"https://a.example/\"><meta property=\"og:type\" content=\"website\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"t\"><meta name=\"twitter:description\" content=\"d\"><script type=\"application/ld+json\">{\"a\":\"b\u{2028}c\"}</script></head><body><main><h1>Hi</h1></main></body></html>"
+    let sep_out = Vec.new<GateFinding>()
+    audit_html_page("index.html", raw_sep, known, false, mut sep_out)
+    assert(has_rule(sep_out, "json-ld-line-sep"))
+
+    let safe_ld = "<!doctype html><html lang=\"en\"><head><meta name=\"description\" content=\"ok\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"t\"><meta property=\"og:description\" content=\"d\"><meta property=\"og:url\" content=\"https://a.example/\"><meta property=\"og:type\" content=\"website\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"t\"><meta name=\"twitter:description\" content=\"d\"><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"headline\":\"\\u003c/script\\u003e\"}</script></head><body><main><h1>Hi</h1></main></body></html>"
+    let ok_out = Vec.new<GateFinding>()
+    audit_html_page("index.html", safe_ld, known, false, mut ok_out)
+    assert(count_errors(ok_out) == 0)
+}
+
+test "web hygiene and ai-discovery audits validate robots, sitemap, llms, security.txt, headers, feed, manifest, and 404" {
+    let now = "2026-12-30T11:37:32Z"
+    let good = Vec.new<GateFinding>()
+    audit_robots_txt("User-agent: *\nAllow: /\nSitemap: https://gatetest.example/sitemap.xml\n", mut good)
+    audit_sitemap_xml("<urlset><url><loc>https://gatetest.example/</loc></url></urlset>", mut good)
+    audit_llms_files("# Gate Test\n\nSummary.", "# Full Export\n\nBody.", mut good)
+    audit_security_txt(valid_security_txt_fixture(), now, mut good)
+    audit_headers(valid_headers_fixture(), mut good)
+    audit_feed_xml("<rss version=\"2.0\"><channel><title>T</title><link>https://gatetest.example/</link></channel></rss>", mut good)
+    audit_webmanifest("{\"name\":\"A\",\"short_name\":\"A\",\"start_url\":\"/\",\"display\":\"standalone\"}", mut good)
+    audit_404_html("<h1>404 Not found</h1><a href=\"/\">Home</a>", mut good)
+    assert(count_errors(good) == 0)
+
+    let bad = Vec.new<GateFinding>()
+    audit_robots_txt("User-agent: *\nAllow: /\n", mut bad)
+    audit_sitemap_xml("<urlset></urlset>", mut bad)
+    audit_llms_files("", "   ", mut bad)
+    audit_security_txt("Contact: http://insecure.example\nExpires: 2026-01-01T00:00:00Z\n", now, mut bad)
+    audit_security_txt("Contact: mailto:sec@example.org\nExpires: not-a-date\n", now, mut bad)
+    audit_headers("/*\n  Content-Security-Policy: default-src *; script-src 'unsafe-inline' 'unsafe-eval'\n  Access-Control-Allow-Origin: *\n", mut bad)
+    audit_feed_xml("<broken/>", mut bad)
+    audit_webmanifest("{\"name\":\"OnlyName\"}", mut bad)
+    audit_404_html("<p>Oops</p>", mut bad)
+
+    assert(has_rule(bad, "robots-sitemap"))
+    assert(has_rule(bad, "sitemap-loc"))
+    assert(has_rule(bad, "llms-empty"))
+    assert(has_rule(bad, "llms-full-empty"))
+    assert(has_rule(bad, "security-txt-contact"))
+    assert(has_rule(bad, "security-txt-expired"))
+    assert(has_rule(bad, "security-txt-expires-format"))
+    assert(has_rule(bad, "csp-wildcard"))
+    assert(has_rule(bad, "csp-unsafe-script"))
+    assert(has_rule(bad, "cors-wildcard"))
+    assert(has_rule(bad, "hsts-missing"))
+    assert(has_rule(bad, "nosniff-missing"))
+    assert(has_rule(bad, "referrer-missing"))
+    assert(has_rule(bad, "feed-invalid"))
+    assert(has_rule(bad, "manifest-key"))
+    assert(has_rule(bad, "404-copy"))
+
+    // Timezone offset handling: 2026-12-30T22:37:32+11:00 equals now (not strictly future).
+    let tz = Vec.new<GateFinding>()
+    audit_security_txt("Contact: mailto:sec@gatetest.example\nExpires: 2026-12-30T22:37:32+11:00\n", now, mut tz)
+    assert(has_rule(tz, "security-txt-expired"))
+}
+
+test "sloptotal scores crisp prose low, flags ai slop hotspots with exact offsets, and escapes highlights" {
+    let crisp = "Static sites load quickly. Each file stays small and predictable. Broken links fail the build before release."
+    let clean_report = analyse_slop(crisp, 20)
+    assert(clean_report.passed)
+    assert(clean_report.avg_score == 0)
+    assert(clean_report.peak_score == 0)
+    assert(clean_report.hotspots.is_empty())
+    assert(clean_report.sentence_count == 3)
+
+    let sloppy = "Plain opening sentence. In today's fast-paced world, it is important to note that we must delve into the seamless tapestry of robust synergy! Moreover, we unlock the full potential of our transformative paradigm."
+    let slop_report = analyse_slop(sloppy, 20)
+    assert(!slop_report.passed)
+    assert(slop_report.avg_score > 20)
+    assert(slop_report.peak_score >= 80)
+    assert(slop_report.hotspots.len() == 2)
+    for span in slop_report.hotspots {
+        let exact = try { std.text.from_utf8_slice(sloppy[span.start..span.end])? } catch { _ => "" }
+        assert(exact == span.sentence)
+        assert(!span.reasons.is_empty())
+    }
+
+    let injected = "In today's digital age, we delve into <script>alert(1)</script> synergy."
+    let inj_rep = analyse_slop(injected, 20)
+    let hl = render_slop_highlights_html(injected, inj_rep)
+    assert(hl.contains("<mark class=\"pulp-slop-hotspot\""))
+    assert(!hl.contains("<script>"))
+    assert(hl.contains("&lt;script&gt;"))
+
+    let html_doc = "<html><head><style>.x{}</style><script>delve tapestry synergy</script></head><body><p>Short clear sentence.</p></body></html>"
+    let html_rep = analyse_html_slop(html_doc, 20)
+    assert(html_rep.passed)
+    assert(html_rep.avg_score == 0)
+}
+
+test "lighthouse static scoring estimates cwv and enforces budgets and end-to-end site gates" {
+    let manifest = pulpcms.config.parse_manifest(gate_sample_manifest())?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("content/index.md", gate_sample_home_md())?
+        std.sys.write_text("content/guide.md", gate_sample_guide_md())?
+        std.sys.write_text("assets/hero.png", "PNGDATA")?
+
+        let _ = pulpcms.build.compile_site(manifest, "main", pulpcms.build.HygieneConfig {})?
+        let now = "2026-12-30T11:37:32Z"
+        let summary = evaluate_site_gates("dist", pulpcms.config.GatesConfig {}, BudgetConfig {}, now, false)
+        assert(summary.audit.passed)
+        assert(summary.audit.errors == 0)
+        assert(summary.lighthouse.composite >= 90)
+        assert(summary.lighthouse.performance >= 90)
+        assert(summary.lighthouse.accessibility >= 90)
+        assert(summary.lighthouse.best_practices >= 90)
+        assert(summary.lighthouse.seo >= 90)
+        assert(summary.slop.passed)
+        assert(summary.passed)
+
+        // Inject a bloated page with blocking scripts and un-dimensioned images.
+        std.sys.write_text("dist/heavy.js", "console.log('x');")?
+        let heavy_html = "<!doctype html><html lang=\"en\"><head><title>H</title><script src=\"heavy.js\"></script><script src=\"heavy.js\"></script><meta name=\"description\" content=\"d\"><link rel=\"canonical\" href=\"https://gatetest.example/heavy/\"><meta property=\"og:title\" content=\"t\"><meta property=\"og:description\" content=\"d\"><meta property=\"og:url\" content=\"https://gatetest.example/heavy/\"><meta property=\"og:type\" content=\"article\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"t\"><meta name=\"twitter:description\" content=\"d\"></head><body><main><h1>H</h1><img src=\"hero.png\" alt=\"a\"><img src=\"hero.png\" alt=\"b\"><img src=\"hero.png\" alt=\"c\"></main></body></html>"
+        std.sys.write_text("dist/heavy.html", heavy_html)?
+        let strict_budget = BudgetConfig { max_js_bytes: 5, min_score: 90 }
+        let heavy_audit = audit_output_dir("dist", now, false)
+        let heavy_lh = score_output_dir("dist", strict_budget, heavy_audit)
+        assert(!heavy_lh.passed)
+        assert(heavy_lh.blocking_scripts == 2)
+        assert(heavy_lh.images_missing_dims == 3)
+        assert(heavy_lh.cwv.cls_milli == 150)
+        assert(heavy_lh.performance < 90)
+        assert(has_rule(heavy_lh.findings, "budget-js"))
+        assert(has_rule(heavy_lh.findings, "cwv-cls"))
+        assert(has_rule(heavy_lh.findings, "blocking-scripts"))
+    }
+}

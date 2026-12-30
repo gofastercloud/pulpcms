@@ -1,0 +1,444 @@
+namespace pulpcms.gate
+
+/// Static performance and Core Web Vitals budget thresholds.
+@derive(Copy, Eq, Show)
+pub struct BudgetConfig {
+    max_html_bytes: u64 = 102400, max_css_bytes: u64 = 51200, max_js_bytes: u64 = 16384,
+    max_image_bytes: u64 = 512000, max_total_bytes: u64 = 1048576, max_dom_elements: u64 = 1500,
+    max_lcp_ms: u64 = 2500, max_cls_milli: u64 = 100, max_inp_ms: u64 = 200, min_score: u64 = 90,
+}
+
+/// Deterministic static Core Web Vitals estimates derived from emitted asset sizes and DOM shape.
+@derive(Copy, Eq, Show)
+pub struct CwvEstimate { lcp_ms: u64, cls_milli: u64, inp_ms: u64 }
+
+/// Static Lighthouse category scores, byte budgets, CWV estimates, and budget findings.
+@derive(Eq, Show)
+pub struct LighthouseScores {
+    performance: u64, accessibility: u64, best_practices: u64, seo: u64, composite: u64, cwv: CwvEstimate,
+    html_bytes: u64, css_bytes: u64, js_bytes: u64, image_bytes: u64, total_bytes: u64,
+    dom_elements: u64, images_missing_dims: u64, blocking_scripts: u64, passed: bool, findings: Vec<GateFinding>,
+}
+
+/// Unified quality gate outcome combining hygiene/a11y/SEO, Lighthouse budgets, and SlopTotal.
+@derive(Eq, Show)
+pub struct SiteGateSummary { passed: bool, audit: GateReport, lighthouse: LighthouseScores, slop: SlopReport }
+
+/// Audits `robots.txt` for non-empty rules and a valid absolute `Sitemap:` directive.
+pub fn audit_robots_txt(content: str, mut out: Vec<GateFinding>) {
+    if std.text.trim(content).is_empty() { push_f(mut out, .Hygiene, .Error, "robots.txt", "robots-empty", "robots.txt is empty"); return () }
+    let has_ua = false
+    let has_sm = false
+    for raw in std.text.lines(content) {
+        let line = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("user-agent:") && !std.text.trim(slice_str(line, 11, line.len())).is_empty() { has_ua = true }
+        else if low.starts_with("sitemap:") {
+            let url = std.text.trim(slice_str(line, 8, line.len()))
+            if pulpcms.content.is_http_url(url) && !url.contains(" ") { has_sm = true }
+        }
+    }
+    if !has_ua { push_f(mut out, .Hygiene, .Error, "robots.txt", "robots-ua", "missing User-agent directive") }
+    if !has_sm { push_f(mut out, .Hygiene, .Error, "robots.txt", "robots-sitemap", "missing valid absolute Sitemap: directive") }
+}
+
+/// Audits `sitemap.xml` for XML urlset envelope and at least one `<loc>` entry.
+pub fn audit_sitemap_xml(content: str, mut out: Vec<GateFinding>) {
+    if std.text.trim(content).is_empty() { push_f(mut out, .Seo, .Error, "sitemap.xml", "sitemap-empty", "sitemap.xml is empty"); return () }
+    if !content.contains("<urlset") || !content.contains("</urlset>") { push_f(mut out, .Seo, .Error, "sitemap.xml", "sitemap-root", "missing <urlset> envelope") }
+    if !content.contains("<loc>http://") && !content.contains("<loc>https://") { push_f(mut out, .Seo, .Error, "sitemap.xml", "sitemap-loc", "missing absolute <loc> URL") }
+}
+
+/// Audits AI-discovery files `llms.txt` and `llms-full.txt` for non-empty structured content.
+pub fn audit_llms_files(llms: str, llms_full: str, mut out: Vec<GateFinding>) {
+    if std.text.trim(llms).is_empty() { push_f(mut out, .Hygiene, .Error, "llms.txt", "llms-empty", "llms.txt is missing or empty") }
+    else if !std.text.trim(llms).starts_with("#") { push_f(mut out, .Hygiene, .Warning, "llms.txt", "llms-heading", "llms.txt should start with H1") }
+    if std.text.trim(llms_full).is_empty() { push_f(mut out, .Hygiene, .Error, "llms-full.txt", "llms-full-empty", "llms-full.txt is missing or empty") }
+}
+
+priv fn parse_2d(s: str, off: u64) -> Option<u64> {
+    if off + 2 > s.len() { return .None }
+    let a = s.byte(off)
+    let b = s.byte(off + 1)
+    if a < 48 || a > 57 || b < 48 || b > 57 { return .None }
+    .Some(((a - 48) * 10 + (b - 48)).to_u64())
+}
+
+priv fn is_leap_year(y: u64) -> bool { (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) }
+
+priv fn days_in_month(y: u64, m: u64) -> u64 {
+    match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => if is_leap_year(y) { 29 } else { 28 }, _ => 0 }
+}
+
+priv fn parse_tz_offset_secs(t: str, start: u64) -> Option<i64> {
+    let pos = start
+    if pos < t.len() && t.byte(pos) == 46 {
+        pos = pos + 1
+        let digits: u64 = 0
+        while pos < t.len() && is_ascii_digit(t.byte(pos)) { pos = pos + 1; digits = digits + 1 }
+        if digits == 0 { return .None }
+    }
+    if pos >= t.len() { return .None }
+    let tb = t.byte(pos)
+    if tb == 90 || tb == 122 { return if pos + 1 == t.len() { .Some(0) } else { .None } }
+    if (tb != 43 && tb != 45) || pos + 6 != t.len() || t.byte(pos + 3) != 58 { return .None }
+    let oh = parse_2d(t, pos + 1)?
+    let om = parse_2d(t, pos + 4)?
+    if oh > 23 || om > 59 { return .None }
+    let mag = (oh * 3600 + om * 60).to_i64()
+    .Some(if tb == 43 { mag } else { -mag })
+}
+
+priv fn parse_rfc3339_utc_secs(ts: str) -> Option<i64> {
+    let t = std.text.trim(ts)
+    if t.len() < 20 || t.byte(4) != 45 || t.byte(7) != 45 || (t.byte(10) != 84 && t.byte(10) != 116)
+        || t.byte(13) != 58 || t.byte(16) != 58 { return .None }
+    let y = parse_2d(t, 0)? * 100 + parse_2d(t, 2)?
+    let mo = parse_2d(t, 5)?
+    let d = parse_2d(t, 8)?
+    let h = parse_2d(t, 11)?
+    let mi = parse_2d(t, 14)?
+    let se = parse_2d(t, 17)?
+    if y < 1970 || mo < 1 || mo > 12 || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || se > 60 { return .None }
+    let tz_off = parse_tz_offset_secs(t, 19)?
+    let days: u64 = d - 1
+    let yr: u64 = 1970
+    while yr < y { days = days + if is_leap_year(yr) { 366 } else { 365 }; yr = yr + 1 }
+    let cm: u64 = 1
+    while cm < mo { days = days + days_in_month(y, cm); cm = cm + 1 }
+    .Some((days * 86400 + h * 3600 + mi * 60 + se).to_i64() - tz_off)
+}
+
+priv fn is_valid_sec_contact(val: str) -> bool {
+    let low = std.text.ascii_lower_str(val)
+    (low.starts_with("mailto:") && val.len() > 7 && val.contains("@"))
+        || (low.starts_with("https://") && val.len() > 8 && !val.contains(" "))
+        || (low.starts_with("tel:") && val.len() > 4)
+}
+
+/// Audits RFC 9116 `.well-known/security.txt` for valid `Contact:` and future RFC 3339 `Expires:` relative to `now_iso`.
+pub fn audit_security_txt(content: str, now_iso: str, mut out: Vec<GateFinding>) {
+    let path = ".well-known/security.txt"
+    if std.text.trim(content).is_empty() { push_f(mut out, .Hygiene, .Error, path, "security-txt-empty", "security.txt is missing or empty"); return () }
+    let has_contact = false
+    let expires_val = ""
+    for raw in std.text.lines(content) {
+        let line = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("contact:") {
+            let v = std.text.trim(slice_str(line, 8, line.len()))
+            if is_valid_sec_contact(v) { has_contact = true }
+            else { push_f(mut out, .Hygiene, .Error, path, "security-txt-contact", "invalid RFC 9116 Contact: '${v}'") }
+        } else if low.starts_with("expires:") { expires_val = std.text.trim(slice_str(line, 8, line.len())) }
+    }
+    if !has_contact { push_f(mut out, .Hygiene, .Error, path, "security-txt-contact-missing", "missing valid Contact: field") }
+    if expires_val.is_empty() { push_f(mut out, .Hygiene, .Error, path, "security-txt-expires-missing", "missing Expires: field"); return () }
+    let exp_s = match parse_rfc3339_utc_secs(expires_val) {
+        .Some(s) => s,
+        .None => { push_f(mut out, .Hygiene, .Error, path, "security-txt-expires-format", "malformed Expires: '${expires_val}'"); return () }
+    }
+    match parse_rfc3339_utc_secs(now_iso) {
+        .Some(now_s) => if exp_s <= now_s { push_f(mut out, .Hygiene, .Error, path, "security-txt-expired", "Expires: '${expires_val}' is not in the future") },
+        .None => push_f(mut out, .Hygiene, .Error, path, "security-txt-now-invalid", "invalid reference timestamp '${now_iso}'"),
+    }
+}
+
+priv fn has_bare_wildcard(val: str) -> bool {
+    for tok in std.text.split(val, " ") {
+        let t = std.text.trim(tok)
+        if t == "*" || t == "http:*" || t == "https:*" { return true }
+    }
+    false
+}
+
+priv fn audit_csp_value(csp: str, mut out: Vec<GateFinding>) {
+    let has_default = false
+    let has_obj = false
+    let has_fa = false
+    for part in std.text.split(csp, ";") {
+        let d = std.text.trim(part)
+        if d.is_empty() { continue }
+        let sp = std.text.find_byte_in(d, 0, d.len(), 32)
+        let name = std.text.ascii_lower_str(slice_str(d, 0, sp))
+        let val = std.text.ascii_lower_str(std.text.trim(slice_str(d, sp, d.len())))
+        if name == "default-src" {
+            has_default = true
+            if has_bare_wildcard(val) { push_f(mut out, .Hygiene, .Error, "_headers", "csp-wildcard", "CSP default-src must not use '*'") }
+        } else if name == "script-src" {
+            if val.contains("'unsafe-eval'") || val.contains("'unsafe-inline'") || has_bare_wildcard(val) {
+                push_f(mut out, .Hygiene, .Error, "_headers", "csp-unsafe-script", "CSP script-src disallows unsafe-inline/eval/'*'")
+            }
+        } else if name == "object-src" && val == "'none'" { has_obj = true }
+        else if name == "frame-ancestors" && (val == "'none'" || val == "'self'") { has_fa = true }
+    }
+    if !has_default { push_f(mut out, .Hygiene, .Error, "_headers", "csp-default-src", "CSP missing default-src") }
+    if !has_obj { push_f(mut out, .Hygiene, .Warning, "_headers", "csp-object-src", "CSP should set object-src 'none'") }
+    if !has_fa { push_f(mut out, .Hygiene, .Warning, "_headers", "csp-frame-ancestors", "CSP should restrict frame-ancestors") }
+}
+
+priv fn record_header(line: str, mut flags: [bool; 5], mut out: Vec<GateFinding>) -> Option<str> {
+    let colon = std.text.find_byte_in(line, 0, line.len(), 58)
+    if colon >= line.len() { return .None }
+    let name = std.text.ascii_lower_str(std.text.trim(slice_str(line, 0, colon)))
+    let val = std.text.trim(slice_str(line, colon + 1, line.len()))
+    let vlow = std.text.ascii_lower_str(val)
+    if name == "content-security-policy" { return .Some(val) }
+    else if name == "strict-transport-security" && vlow.contains("max-age=") { flags[0] = true }
+    else if name == "x-content-type-options" && vlow == "nosniff" { flags[1] = true }
+    else if name == "referrer-policy" && !val.is_empty() { flags[2] = true }
+    else if name == "permissions-policy" && !val.is_empty() { flags[3] = true }
+    else if name == "x-frame-options" && (vlow == "deny" || vlow == "sameorigin") { flags[4] = true }
+    else if name == "access-control-allow-origin" && val == "*" { push_f(mut out, .Hygiene, .Error, "_headers", "cors-wildcard", "unsafe CORS '*' default") }
+    .None
+}
+
+/// Audits `_headers` for strict CSP, required security headers, and absence of unsafe wildcard defaults.
+pub fn audit_headers(content: str, mut out: Vec<GateFinding>) {
+    if std.text.trim(content).is_empty() { push_f(mut out, .Hygiene, .Error, "_headers", "headers-empty", "_headers missing or empty"); return () }
+    let csp = ""
+    let flags: [bool; 5] = [false, false, false, false, false]
+    for raw in std.text.lines(content) {
+        let line = std.text.trim(raw)
+        if !line.is_empty() && !line.starts_with("#") && !line.starts_with("/") {
+            match record_header(line, mut flags, mut out) { .Some(v) => csp = v, .None => () }
+        }
+    }
+    if csp.is_empty() { push_f(mut out, .Hygiene, .Error, "_headers", "csp-missing", "missing Content-Security-Policy") }
+    else { audit_csp_value(csp, mut out) }
+    if !flags[0] { push_f(mut out, .Hygiene, .Error, "_headers", "hsts-missing", "missing Strict-Transport-Security") }
+    if !flags[1] { push_f(mut out, .Hygiene, .Error, "_headers", "nosniff-missing", "missing X-Content-Type-Options: nosniff") }
+    if !flags[2] { push_f(mut out, .Hygiene, .Error, "_headers", "referrer-missing", "missing Referrer-Policy") }
+    if !flags[3] { push_f(mut out, .Hygiene, .Warning, "_headers", "permissions-missing", "missing Permissions-Policy") }
+    if !flags[4] { push_f(mut out, .Hygiene, .Warning, "_headers", "xfo-missing", "missing X-Frame-Options") }
+}
+
+/// Audits `feed.xml` (RSS 2.0 or Atom) for required feed envelope fields.
+pub fn audit_feed_xml(content: str, mut out: Vec<GateFinding>) {
+    if std.text.trim(content).is_empty() { push_f(mut out, .Hygiene, .Error, "feed.xml", "feed-empty", "feed.xml missing or empty"); return () }
+    let ok = (content.contains("<rss") && content.contains("<channel>") && content.contains("<title>") && content.contains("<link>"))
+        || (content.contains("<feed") && content.contains("<title>") && content.contains("<id>"))
+    if !ok { push_f(mut out, .Hygiene, .Error, "feed.xml", "feed-invalid", "feed.xml must be valid RSS 2.0 or Atom") }
+}
+
+/// Audits `manifest.webmanifest` for JSON envelope and required install metadata keys.
+pub fn audit_webmanifest(content: str, mut out: Vec<GateFinding>) {
+    let t = std.text.trim(content)
+    if t.is_empty() || !t.starts_with("{") || !t.ends_with("}") {
+        push_f(mut out, .Hygiene, .Error, "manifest.webmanifest", "manifest-invalid", "manifest.webmanifest must be JSON object"); return ()
+    }
+    for key in ["\"name\"", "\"short_name\"", "\"start_url\"", "\"display\""] {
+        if !t.contains(key) { push_f(mut out, .Hygiene, .Error, "manifest.webmanifest", "manifest-key", "missing ${key}") }
+    }
+}
+
+/// Audits `404.html` for 404 wording and home navigation link.
+pub fn audit_404_html(content: str, mut out: Vec<GateFinding>) {
+    let low = std.text.ascii_lower_str(content)
+    if std.text.trim(content).is_empty() { push_f(mut out, .Hygiene, .Error, "404.html", "404-empty", "404.html missing or empty"); return () }
+    if !low.contains("404") && !low.contains("not found") { push_f(mut out, .Hygiene, .Error, "404.html", "404-copy", "404.html lacks not-found wording") }
+    if !low.contains("href=\"/\"") && !low.contains("href='/'") { push_f(mut out, .Hygiene, .Warning, "404.html", "404-home-link", "404.html lacks home link") }
+}
+
+priv fn join_gate_path(base: str, child: str) -> str {
+    if base.is_empty() || base == "." { return child.clone() }
+    if child.is_empty() || child == "." { return base.clone() }
+    if base.ends_with("/") { "${base}${child}" } else { "${base}/${child}" }
+}
+
+priv fn collect_output_files(root: str, rel_dir: str, mut files: Vec<str>, mut out: Vec<GateFinding>) needs { std.sys.Fs } {
+    let full = join_gate_path(root, rel_dir)
+    let entries = try { std.sys.Fs.list(full)? } catch {
+        std.sys.IoError { .. } => { push_f(mut out, .Hygiene, .Error, full, "io-list", "failed to list output dir"); return () }
+    }
+    for entry in entries {
+        if !pulpcms.content.is_safe_rel_path(entry.name) { push_f(mut out, .Hygiene, .Error, entry.name, "unsafe-path", "unsafe path entry"); continue }
+        let rel = join_gate_path(rel_dir, entry.name)
+        if entry.kind == std.sys.FileKind.Symlink { push_f(mut out, .Hygiene, .Error, rel, "symlink-refused", "symlink refused") }
+        else if entry.kind == std.sys.FileKind.Dir { collect_output_files(root, rel, mut files, mut out) }
+        else if entry.kind == std.sys.FileKind.File { files.push(rel) }
+    }
+}
+
+priv fn read_safe_text(root: str, rel: str) -> str needs { std.sys.Fs } {
+    if !pulpcms.content.is_safe_rel_path(rel) { return "" }
+    try { std.sys.Fs.read_text(join_gate_path(root, rel))? } catch { _ => "" }
+}
+
+/// Audits a compiled site output directory for web hygiene, AI discovery, a11y, SEO, links, and CSS contrast.
+pub fn audit_output_dir(output_dir: str, now_iso: str, require_aaa: bool) -> GateReport needs { std.sys.Fs } {
+    let out = Vec.new<GateFinding>()
+    if !pulpcms.content.is_safe_rel_path(output_dir) {
+        push_f(mut out, .Hygiene, .Error, output_dir, "unsafe-path", "unsafe output directory path")
+        return summarise_findings(move out)
+    }
+    let files = Vec.new<str>()
+    collect_output_files(output_dir, "", mut files, mut out)
+    let known = Set.new<str>()
+    for f in files { let _ = known.insert(f.clone()) }
+    audit_robots_txt(read_safe_text(output_dir, "robots.txt"), mut out)
+    audit_sitemap_xml(read_safe_text(output_dir, "sitemap.xml"), mut out)
+    audit_llms_files(read_safe_text(output_dir, "llms.txt"), read_safe_text(output_dir, "llms-full.txt"), mut out)
+    audit_security_txt(read_safe_text(output_dir, ".well-known/security.txt"), now_iso, mut out)
+    audit_headers(read_safe_text(output_dir, "_headers"), mut out)
+    audit_feed_xml(read_safe_text(output_dir, "feed.xml"), mut out)
+    audit_webmanifest(read_safe_text(output_dir, "manifest.webmanifest"), mut out)
+    audit_404_html(read_safe_text(output_dir, "404.html"), mut out)
+    for rel in files {
+        let low = std.text.ascii_lower_str(rel)
+        if low.ends_with(".html") {
+            audit_html_page(rel, read_safe_text(output_dir, rel), known, require_aaa, mut out)
+        } else if low.ends_with(".css") {
+            for issue in audit_css_contrast(rel, read_safe_text(output_dir, rel), require_aaa) {
+                push_f(mut out, .Contrast, .Error, rel, "wcag-contrast", "${issue.selector} (${issue.fg} on ${issue.bg}) fails contrast")
+            }
+        }
+    }
+    summarise_findings(move out)
+}
+
+/// Counts opening DOM element tags in an HTML document.
+pub fn count_dom_elements(html: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 1 < html.len() {
+        if html.byte(i) == 60 {
+            let nx = html.byte(i + 1)
+            if nx != 47 && nx != 33 && nx != 63 && ((nx >= 97 && nx <= 122) || (nx >= 65 && nx <= 90)) { n = n + 1 }
+        }
+        i = i + 1
+    }
+    n
+}
+
+/// Counts `<img>` elements lacking explicit `width` or `height` attributes.
+pub fn count_images_missing_dims(html: str) -> u64 {
+    let n: u64 = 0
+    let low = std.text.ascii_lower_str(html)
+    let pos: u64 = 0
+    while pos < low.len() {
+        let s = find_substr(low, "<img", pos)
+        if s >= low.len() { break }
+        let gt = std.text.find_byte_in(low, s, low.len(), 62)
+        if gt >= low.len() { break }
+        let tag = slice_str(low, s + 4, gt)
+        if !tag.contains("width=") || !tag.contains("height=") { n = n + 1 }
+        pos = gt + 1
+    }
+    n
+}
+
+/// Counts render-blocking external `<script src=...>` elements lacking `defer`, `async`, or `type="module"`.
+pub fn count_blocking_scripts(html: str) -> u64 {
+    let n: u64 = 0
+    let low = std.text.ascii_lower_str(html)
+    let pos: u64 = 0
+    while pos < low.len() {
+        let s = find_substr(low, "<script", pos)
+        if s >= low.len() { break }
+        let gt = std.text.find_byte_in(low, s, low.len(), 62)
+        if gt >= low.len() { break }
+        let tag = slice_str(low, s + 7, gt)
+        if tag.contains("src=") && !tag.contains("defer") && !tag.contains("async") && !tag.contains("type=\"module\"") && !tag.contains("type='module'") { n = n + 1 }
+        pos = gt + 1
+    }
+    n
+}
+
+/// Estimates Core Web Vitals deterministically from payload sizes, missing image dims, and blocking scripts.
+pub fn estimate_cwv(html_b: u64, css_b: u64, js_b: u64, img_b: u64, miss_dims: u64, block_js: u64) -> CwvEstimate {
+    let lcp = 600 + html_b / 200 + css_b / 150 + img_b / 1200 + block_js * 350
+    let raw_cls = miss_dims * 50
+    CwvEstimate { lcp_ms: lcp, cls_milli: if raw_cls > 1000 { 1000 } else { raw_cls }, inp_ms: 40 + js_b / 250 + block_js * 80 }
+}
+
+priv fn sub_score(score: u64, penalty: u64) -> u64 { if penalty >= score { 0 } else { score - penalty } }
+
+priv fn is_image_ext(p: str) -> bool {
+    p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".webp")
+        || p.ends_with(".avif") || p.ends_with(".gif") || p.ends_with(".svg") || p.ends_with(".ico")
+}
+
+priv fn check_perf_budgets(
+    dir: str, b: BudgetConfig, cwv: CwvEstimate, sizes: [u64; 7], mut findings: Vec<GateFinding>,
+) -> u64 {
+    let perf: u64 = 100
+    if sizes[0] > b.max_html_bytes { perf = sub_score(perf, 15); push_f(mut findings, .Performance, .Error, dir, "budget-html", "HTML payload exceeds budget") }
+    if sizes[1] > b.max_css_bytes { perf = sub_score(perf, 15); push_f(mut findings, .Performance, .Error, dir, "budget-css", "CSS payload exceeds budget") }
+    if sizes[2] > b.max_js_bytes { perf = sub_score(perf, 20); push_f(mut findings, .Performance, .Error, dir, "budget-js", "JS payload exceeds budget") }
+    if sizes[3] > b.max_image_bytes { perf = sub_score(perf, 15); push_f(mut findings, .Performance, .Error, dir, "budget-images", "image payload exceeds budget") }
+    if sizes[4] > b.max_total_bytes { perf = sub_score(perf, 15); push_f(mut findings, .Performance, .Error, dir, "budget-total", "total payload exceeds budget") }
+    if sizes[5] > b.max_dom_elements { perf = sub_score(perf, 10); push_f(mut findings, .Performance, .Warning, dir, "budget-dom", "DOM elements exceed budget") }
+    if cwv.lcp_ms > b.max_lcp_ms { perf = sub_score(perf, 15); push_f(mut findings, .Performance, .Error, dir, "cwv-lcp", "LCP ${cwv.lcp_ms}ms exceeds budget") }
+    if cwv.cls_milli > b.max_cls_milli { perf = sub_score(perf, 15); push_f(mut findings, .Performance, .Error, dir, "cwv-cls", "CLS ${cwv.cls_milli}/1000 exceeds budget") }
+    if cwv.inp_ms > b.max_inp_ms { perf = sub_score(perf, 10); push_f(mut findings, .Performance, .Warning, dir, "cwv-inp", "INP ${cwv.inp_ms}ms exceeds budget") }
+    if sizes[6] > 0 { perf = sub_score(perf, sizes[6] * 10); push_f(mut findings, .Performance, .Warning, dir, "blocking-scripts", "${sizes[6]} blocking script(s)") }
+    perf
+}
+
+/// Computes static Lighthouse category scores and enforces CWV/payload budgets over `output_dir`.
+pub fn score_output_dir(output_dir: str, budget: BudgetConfig, audit: GateReport) -> LighthouseScores needs { std.sys.Fs } {
+    let findings = Vec.new<GateFinding>()
+    let files = Vec.new<str>()
+    let ignore = Vec.new<GateFinding>()
+    if pulpcms.content.is_safe_rel_path(output_dir) { collect_output_files(output_dir, "", mut files, mut ignore) }
+    let sizes: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let miss_dims: u64 = 0
+    let missing_vp = false
+    for rel in files {
+        let low = std.text.ascii_lower_str(rel)
+        let bytes = try { std.sys.Fs.read(join_gate_path(output_dir, rel))?.len() } catch { _ => 0 }
+        sizes[4] = sizes[4] + bytes
+        if low.ends_with(".html") {
+            sizes[0] = sizes[0] + bytes
+            let html = read_safe_text(output_dir, rel)
+            sizes[5] = sizes[5] + count_dom_elements(html)
+            miss_dims = miss_dims + count_images_missing_dims(html)
+            sizes[6] = sizes[6] + count_blocking_scripts(html)
+            if !std.text.ascii_lower_str(html).contains("name=\"viewport\"") { missing_vp = true }
+        } else if low.ends_with(".css") { sizes[1] = sizes[1] + bytes }
+        else if low.ends_with(".js") || low.ends_with(".mjs") { sizes[2] = sizes[2] + bytes }
+        else if is_image_ext(low) { sizes[3] = sizes[3] + bytes }
+    }
+    let cwv = estimate_cwv(sizes[0], sizes[1], sizes[2], sizes[3], miss_dims, sizes[6])
+    let perf = check_perf_budgets(output_dir, budget, cwv, sizes, mut findings)
+    let a11y: u64 = 100; let bp: u64 = if missing_vp { 85 } else { 100 }; let seo: u64 = 100
+    for f in audit.findings {
+        let pen: u64 = if f.severity == Severity.Error { 15 } else { 5 }
+        match f.category { .A11y | .Contrast => a11y = sub_score(a11y, pen), .Seo => seo = sub_score(seo, pen), .Hygiene | .Links => bp = sub_score(bp, pen), _ => () }
+    }
+    let composite = (perf + a11y + bp + seo) / 4
+    let passed = composite >= budget.min_score && audit.passed && count_errors(findings) == 0
+    LighthouseScores {
+        performance: perf, accessibility: a11y, best_practices: bp, seo, composite, cwv,
+        html_bytes: sizes[0], css_bytes: sizes[1], js_bytes: sizes[2], image_bytes: sizes[3], total_bytes: sizes[4],
+        dom_elements: sizes[5], images_missing_dims: miss_dims, blocking_scripts: sizes[6], passed, findings,
+    }
+}
+
+/// Runs the full deterministic quality gate suite (a11y, SEO, web hygiene, Lighthouse, and SlopTotal) on `output_dir`.
+pub fn evaluate_site_gates(
+    output_dir: str, gates: pulpcms.config.GatesConfig, budget: BudgetConfig, now_iso: str, require_aaa: bool,
+) -> SiteGateSummary needs { std.sys.Fs } {
+    let audit = audit_output_dir(output_dir, now_iso, require_aaa)
+    let eff = BudgetConfig {
+        max_html_bytes: budget.max_html_bytes, max_css_bytes: budget.max_css_bytes, max_js_bytes: budget.max_js_bytes,
+        max_image_bytes: budget.max_image_bytes, max_total_bytes: budget.max_total_bytes, max_dom_elements: budget.max_dom_elements,
+        max_lcp_ms: budget.max_lcp_ms, max_cls_milli: budget.max_cls_milli, max_inp_ms: budget.max_inp_ms, min_score: gates.lighthouse_min,
+    }
+    let lighthouse = score_output_dir(output_dir, eff, audit)
+    let prose = std.text.Builder.new()
+    let files = Vec.new<str>()
+    let ignore = Vec.new<GateFinding>()
+    if pulpcms.content.is_safe_rel_path(output_dir) { collect_output_files(output_dir, "", mut files, mut ignore) }
+    for rel in files {
+        let low = std.text.ascii_lower_str(rel)
+        if low.ends_with(".html") && low != "404.html" {
+            let body = strip_html_to_text(read_safe_text(output_dir, rel))
+            if !body.is_empty() { prose.push_line(body) }
+        }
+    }
+    let slop = analyse_slop(prose.finish(), gates.slop_max)
+    SiteGateSummary { passed: (!gates.a11y && !gates.seo || audit.passed) && lighthouse.passed && slop.passed, audit, lighthouse, slop }
+}

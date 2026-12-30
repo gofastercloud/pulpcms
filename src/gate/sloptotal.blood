@@ -1,0 +1,363 @@
+namespace pulpcms.gate
+
+/// Severity assigned to a deterministic quality gate finding.
+@derive(Copy, Eq, Show)
+pub enum Severity { Error, Warning }
+
+/// Logical category classifying a quality gate finding.
+@derive(Copy, Eq, Show)
+pub enum GateCategory { A11y, Seo, Hygiene, Links, Contrast, Performance }
+
+/// Structured finding emitted by an accessibility, SEO, hygiene, performance, or slop gate.
+@derive(Eq, Show)
+pub struct GateFinding {
+    category: GateCategory, severity: Severity, path: str, rule: str, message: str,
+}
+
+/// Aggregated report produced by running deterministic gate checks over a site output directory.
+@derive(Eq, Show)
+pub struct GateReport {
+    passed: bool, errors: u64, warnings: u64, findings: Vec<GateFinding>,
+}
+
+/// Constructs a structured `GateFinding`.
+pub fn new_finding(cat: GateCategory, sev: Severity, path: str, rule: str, message: str) -> GateFinding {
+    GateFinding { category: cat, severity: sev, path: path.clone(), rule: rule.clone(), message: message.clone() }
+}
+
+/// Appends a constructed `GateFinding` to `out`.
+pub fn push_f(mut out: Vec<GateFinding>, cat: GateCategory, sev: Severity, path: str, rule: str, msg: str) {
+    out.push(new_finding(cat, sev, path, rule, msg))
+}
+
+/// Counts findings with `Severity.Error`.
+pub fn count_errors(findings: [GateFinding]) -> u64 {
+    let n: u64 = 0
+    for f in findings { if f.severity == Severity.Error { n = n + 1 } }
+    n
+}
+
+/// Counts findings with `Severity.Warning`.
+pub fn count_warnings(findings: [GateFinding]) -> u64 {
+    let n: u64 = 0
+    for f in findings { if f.severity == Severity.Warning { n = n + 1 } }
+    n
+}
+
+/// Builds a `GateReport` from a finding list (`passed` is true iff zero errors exist).
+pub fn summarise_findings(move findings: Vec<GateFinding>) -> GateReport {
+    let errors = count_errors(findings)
+    let warnings = count_warnings(findings)
+    GateReport { passed: errors == 0, errors, warnings, findings }
+}
+
+/// Safely slices UTF-8 string bytes `[lo, hi)`, returning `""` on invalid bounds or UTF-8.
+pub fn slice_str(s: str, lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > s.len() { return "" }
+    try { std.text.from_utf8_slice(s[lo..hi])? } catch { _ => "" }
+}
+
+/// Returns the byte index of the first occurrence of `needle` in `hay` from `start`, or `hay.len()`.
+pub fn find_substr(hay: str, needle: str, start: u64) -> u64 {
+    if needle.is_empty() || start + needle.len() > hay.len() { return hay.len() }
+    let limit = hay.len() - needle.len()
+    let i = start
+    while i <= limit {
+        let j: u64 = 0
+        let ok = true
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { ok = false; break }
+            j = j + 1
+        }
+        if ok { return i }
+        i = i + 1
+    }
+    hay.len()
+}
+
+/// Case-insensitive ASCII substring search returning the byte offset or `hay.len()`.
+pub fn find_substr_ci(hay: str, needle: str, start: u64) -> u64 {
+    find_substr(std.text.ascii_lower_str(hay), std.text.ascii_lower_str(needle), start)
+}
+
+/// Returns true for ASCII whitespace bytes (space, tab, LF, CR).
+pub fn is_ws_byte(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+/// Highlighted sentence span with byte offsets and explainable SlopTotal reasons.
+@derive(Eq, Show)
+pub struct SlopSpan {
+    start: u64, end: u64, sentence: str, score: u64, reasons: Vec<str>,
+}
+
+/// Deterministic SlopTotal report containing aggregate scores and per-sentence hotspots.
+@derive(Eq, Show)
+pub struct SlopReport {
+    avg_score: u64, peak_score: u64, sentence_count: u64, word_count: u64,
+    hotspots: Vec<SlopSpan>, sentences: Vec<SlopSpan>, passed: bool, threshold: u64,
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 39 || b == 45
+}
+
+priv fn buzzword_lexicon() -> Vec<(str, u64)> {
+    let w = Vec.new<(str, u64)>()
+    w.push(("delve", 22)); w.push(("tapestry", 24)); w.push(("synergy", 20)); w.push(("leverage", 14))
+    w.push(("utilize", 12)); w.push(("paradigm", 18)); w.push(("holistic", 16)); w.push(("seamless", 18))
+    w.push(("seamlessly", 20)); w.push(("robust", 12)); w.push(("cutting-edge", 18)); w.push(("game-changer", 22))
+    w.push(("unleash", 18)); w.push(("elevate", 14)); w.push(("empower", 14)); w.push(("foster", 12))
+    w.push(("beacon", 20)); w.push(("testament", 18)); w.push(("cornerstone", 16)); w.push(("myriad", 16))
+    w.push(("plethora", 18)); w.push(("paramount", 16)); w.push(("pivotal", 16)); w.push(("realm", 16))
+    w.push(("embark", 18)); w.push(("underscore", 16)); w.push(("transformative", 18))
+    w.push(("revolutionise", 18)); w.push(("revolutionize", 18)); w.push(("moreover", 12))
+    w.push(("furthermore", 12)); w.push(("additionally", 10)); w.push(("landscape", 10))
+    w
+}
+
+priv fn filler_phrase_lexicon() -> Vec<(str, u64)> {
+    let p = Vec.new<(str, u64)>()
+    p.push(("in today's fast-paced world", 32)); p.push(("in today's digital age", 30))
+    p.push(("it is important to note", 26)); p.push(("it's important to note", 26))
+    p.push(("it is worth noting", 24)); p.push(("it's worth noting", 24))
+    p.push(("at the end of the day", 22)); p.push(("needless to say", 20)); p.push(("as an ai", 40))
+    p.push(("without further ado", 26)); p.push(("let's dive in", 26)); p.push(("dive into", 18))
+    p.push(("take it to the next level", 28)); p.push(("game changing", 20)); p.push(("in conclusion", 16))
+    p.push(("to summarise", 14)); p.push(("to summarize", 14)); p.push(("in summary", 14))
+    p.push(("navigate the complexities", 28)); p.push(("ever-evolving", 22))
+    p.push(("unlock the power", 26)); p.push(("unlock the full potential", 30))
+    p.push(("plays a crucial role", 22)); p.push(("stands as a testament", 28))
+    p
+}
+
+priv fn tokenise_words(text: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(text)
+    let words = Vec.new<str>()
+    let i: u64 = 0
+    while i < low.len() {
+        while i < low.len() && !is_word_byte(low.byte(i)) { i = i + 1 }
+        let start = i
+        while i < low.len() && is_word_byte(low.byte(i)) { i = i + 1 }
+        if i > start {
+            let w = slice_str(low, start, i)
+            if !w.is_empty() { words.push(w) }
+        }
+    }
+    words
+}
+
+priv fn count_em_dashes(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s.byte(i) == 226 && s.byte(i + 1) == 128 && s.byte(i + 2) == 148 {
+            count = count + 1; i = i + 3
+        } else if i + 1 < s.len() && s.byte(i) == 45 && s.byte(i + 1) == 45 {
+            count = count + 1; i = i + 2
+        } else { i = i + 1 }
+    }
+    count
+}
+
+priv fn is_common_abbrev(text: str, dot_pos: u64) -> bool {
+    let start = dot_pos
+    while start > 0 && is_word_byte(text.byte(start - 1)) { start = start - 1 }
+    let w = std.text.ascii_lower_str(slice_str(text, start, dot_pos))
+    w == "mr" || w == "mrs" || w == "ms" || w == "dr" || w == "st" || w == "vs" || w == "etc" || w == "e.g" || w == "i.e"
+}
+
+priv fn push_trimmed_span(text: str, lo: u64, hi: u64, mut out: Vec<(u64, u64, str)>) {
+    let s = lo
+    let e = hi
+    while s < e && is_ws_byte(text.byte(s)) { s = s + 1 }
+    while e > s && is_ws_byte(text.byte(e - 1)) { e = e - 1 }
+    if e > s { out.push((s, e, slice_str(text, s, e))) }
+}
+
+priv fn split_sentences_with_offsets(text: str) -> Vec<(u64, u64, str)> {
+    let out = Vec.new<(u64, u64, str)>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 46 || b == 33 || b == 63 {
+            if b == 46 && is_common_abbrev(text, i) { i = i + 1; continue }
+            let next_ok = i + 1 >= text.len() || is_ws_byte(text.byte(i + 1)) || text.byte(i + 1) == 34 || text.byte(i + 1) == 41
+            if next_ok {
+                let end = i + 1
+                while end < text.len() && (text.byte(end) == 46 || text.byte(end) == 33 || text.byte(end) == 63 || text.byte(end) == 34) { end = end + 1 }
+                push_trimmed_span(text, start, end, mut out)
+                start = end; i = end; continue
+            }
+        } else if b == 10 && i + 1 < text.len() && text.byte(i + 1) == 10 {
+            push_trimmed_span(text, start, i, mut out)
+            start = i + 2; i = i + 2; continue
+        }
+        i = i + 1
+    }
+    push_trimmed_span(text, start, text.len(), mut out)
+    out
+}
+
+priv fn score_sentence(
+    sentence: str,
+    buzz: [(str, u64)],
+    fillers: [(str, u64)],
+    prev_starter: str,
+    starter_run: u64,
+    mut seen_trigrams: Set<str>,
+) -> (u64, str, u64, Vec<str>) {
+    let low = std.text.ascii_lower_str(sentence)
+    let words = tokenise_words(sentence)
+    let word_set = Set.new<str>()
+    for w in words { let _ = word_set.insert(w.clone()) }
+    let score: u64 = 0
+    let reasons = Vec.new<str>()
+    for pair in buzz {
+        let (term, weight) = pair
+        let hit = if term.contains("-") { find_substr(low, term, 0) < low.len() } else { word_set.contains(term) }
+        if hit { score = score + weight; reasons.push("buzzword:${term}") }
+    }
+    for pair in fillers {
+        let (phrase, weight) = pair
+        if find_substr(low, phrase, 0) < low.len() { score = score + weight; reasons.push("filler:${phrase}") }
+    }
+    if words.len() > 45 { score = score + 20; reasons.push("bloated-sentence") }
+    else if words.len() > 32 { score = score + 10; reasons.push("long-sentence") }
+    if count_em_dashes(sentence) >= 2 { score = score + 12; reasons.push("em-dash-overuse") }
+    let starter = if words.len() > 0 { words[0].clone() } else { "" }
+    let next_run = if !starter.is_empty() && starter == prev_starter { starter_run + 1 } else { 1 }
+    if next_run >= 3 { score = score + 12; reasons.push("repeated-starter:${starter}") }
+    let repeated_tri = false
+    if words.len() >= 3 {
+        let idx: u64 = 0
+        while idx + 2 < words.len() {
+            let tri = "${words[idx]} ${words[idx + 1]} ${words[idx + 2]}"
+            if !seen_trigrams.insert(tri) && !repeated_tri {
+                score = score + 10; reasons.push("repeated-phrase"); repeated_tri = true
+            }
+            idx = idx + 1
+        }
+    }
+    (if score > 100 { 100 } else { score }, starter, next_run, reasons)
+}
+
+/// Analyses plain prose deterministically and returns aggregate scores plus per-sentence Slop Hotspot spans.
+pub fn analyse_slop(text: str, slop_max: u64) -> SlopReport {
+    let raw_spans = split_sentences_with_offsets(text)
+    let buzz = buzzword_lexicon()
+    let fillers = filler_phrase_lexicon()
+    let seen_trigrams = Set.new<str>()
+    let sentences = Vec.new<SlopSpan>()
+    let hotspots = Vec.new<SlopSpan>()
+    let total_score: u64 = 0
+    let peak: u64 = 0
+    let total_words: u64 = 0
+    let prev_starter = ""
+    let starter_run: u64 = 0
+    for span in raw_spans {
+        let (start, end, sent) = span
+        total_words = total_words + tokenise_words(sent).len()
+        let (sc, next_starter, next_run, reasons) = score_sentence(
+            sent, buzz, fillers, prev_starter, starter_run, mut seen_trigrams,
+        )
+        prev_starter = next_starter
+        starter_run = next_run
+        total_score = total_score + sc
+        if sc > peak { peak = sc }
+        let entry = SlopSpan { start, end, sentence: sent.clone(), score: sc, reasons }
+        if sc >= 25 { hotspots.push(entry.clone()) }
+        sentences.push(entry)
+    }
+    let count = sentences.len()
+    let avg = if count == 0 { 0 } else { total_score / count }
+    SlopReport {
+        avg_score: avg, peak_score: peak, sentence_count: count, word_count: total_words,
+        hotspots, sentences, passed: avg <= slop_max, threshold: slop_max,
+    }
+}
+
+priv fn decode_entity_token(ent: str) -> Option<u8> {
+    match ent {
+        "&amp;" => .Some(38), "&lt;" => .Some(60), "&gt;" => .Some(62),
+        "&quot;" => .Some(34), "&#39;" => .Some(39), "&nbsp;" => .Some(32), _ => .None,
+    }
+}
+
+priv fn decode_basic_entities(text: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 38 {
+            let semi = std.text.find_byte_in(text, i + 1, text.len(), 59)
+            if semi < text.len() && semi - i <= 8 {
+                match decode_entity_token(slice_str(text, i, semi + 1)) {
+                    .Some(b) => { out.push_byte(b); i = semi + 1; continue }
+                    .None => (),
+                }
+            }
+        }
+        out.push_byte(text.byte(i)); i = i + 1
+    }
+    out.finish()
+}
+
+priv fn skip_html_tag(html: str, low: str, i: u64) -> u64 {
+    let rem = slice_str(low, i, if i + 7 < low.len() { i + 7 } else { low.len() })
+    if rem.starts_with("<script") {
+        let end = find_substr(low, "</script>", i + 7)
+        return if end < low.len() { end + 9 } else { low.len() }
+    }
+    if rem.starts_with("<style") {
+        let end = find_substr(low, "</style>", i + 6)
+        return if end < low.len() { end + 8 } else { low.len() }
+    }
+    let gt = std.text.find_byte_in(html, i + 1, html.len(), 62)
+    if gt < html.len() { gt + 1 } else { html.len() }
+}
+
+/// Extracts visible prose from an HTML document, stripping `<script>`, `<style>`, and markup tags.
+pub fn strip_html_to_text(html: str) -> str {
+    let low = std.text.ascii_lower_str(html)
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let prev_space = true
+    while i < html.len() {
+        if html.byte(i) == 60 {
+            i = skip_html_tag(html, low, i)
+            if !prev_space { out.push_byte(32); prev_space = true }
+            continue
+        }
+        let b = html.byte(i)
+        if is_ws_byte(b) { if !prev_space { out.push_byte(32); prev_space = true } }
+        else { out.push_byte(b); prev_space = false }
+        i = i + 1
+    }
+    std.text.trim(decode_basic_entities(out.finish()))
+}
+
+/// Runs SlopTotal analysis on the visible body text of an HTML page.
+pub fn analyse_html_slop(html: str, slop_max: u64) -> SlopReport {
+    analyse_slop(strip_html_to_text(html), slop_max)
+}
+
+/// Renders HTML-escaped prose with Slop Hotspot spans wrapped in `<mark class="pulp-slop-hotspot">`.
+pub fn render_slop_highlights_html(text: str, report: SlopReport) -> str {
+    let out = std.text.Builder.new()
+    let cursor: u64 = 0
+    for span in report.hotspots {
+        if span.start < cursor || span.end > text.len() || span.end <= span.start { continue }
+        out.push_str(pulpcms.content.escape_html(slice_str(text, cursor, span.start)))
+        let rbuf = std.text.Builder.new()
+        let r_i: u64 = 0
+        while r_i < span.reasons.len() {
+            if r_i > 0 { rbuf.push_str(",") }
+            rbuf.push_str(span.reasons[r_i]); r_i = r_i + 1
+        }
+        let esc_r = pulpcms.content.escape_html(rbuf.finish())
+        let esc_s = pulpcms.content.escape_html(slice_str(text, span.start, span.end))
+        out.push_str("<mark class=\"pulp-slop-hotspot\" data-score=\"${span.score}\" data-reasons=\"${esc_r}\">${esc_s}</mark>")
+        cursor = span.end
+    }
+    out.push_str(pulpcms.content.escape_html(slice_str(text, cursor, text.len())))
+    out.finish()
+}

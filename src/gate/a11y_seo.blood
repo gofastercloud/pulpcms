@@ -1,0 +1,435 @@
+namespace pulpcms.gate
+
+/// WCAG 2.1 contrast classification level for a foreground/background colour pair.
+@derive(Copy, Eq, Show)
+pub enum WcagLevel { Fail, AaLarge, Aa, Aaa }
+
+/// Contrast ratio diagnostic produced by parsing CSS rules and custom properties.
+@derive(Eq, Show)
+pub struct ContrastIssue {
+    path: str, selector: str, fg: str, bg: str, ratio: f64, large_text: bool, level: WcagLevel,
+}
+
+/// Returns true if `b` is an ASCII decimal digit (`'0'`–`'9'`).
+pub fn is_ascii_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || is_ascii_digit(b) || b == 45 || b == 95
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    -1
+}
+
+/// Classifies a WCAG 2.1 contrast ratio against AA/AAA thresholds.
+pub fn classify_wcag_level(ratio: f64, large_text: bool) -> WcagLevel {
+    if large_text {
+        if ratio >= 4.5 { return .Aaa }
+        if ratio >= 3.0 { return .Aa }
+        return .Fail
+    }
+    if ratio >= 7.0 { return .Aaa }
+    if ratio >= 4.5 { return .Aa }
+    if ratio >= 3.0 { return .AaLarge }
+    .Fail
+}
+
+priv fn strip_css_comments(css: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < css.len() {
+        if i + 1 < css.len() && css.byte(i) == 47 && css.byte(i + 1) == 42 {
+            let end = find_substr(css, "*/", i + 2)
+            i = if end < css.len() { end + 2 } else { css.len() }
+        } else { out.push_byte(css.byte(i)); i = i + 1 }
+    }
+    out.finish()
+}
+
+priv fn named_css_colour(name: str) -> Option<pulpcms.design.Rgb> {
+    match name {
+        "black" => .Some(pulpcms.design.Rgb { r: 0, g: 0, b: 0 }),
+        "white" => .Some(pulpcms.design.Rgb { r: 255, g: 255, b: 255 }),
+        "red" => .Some(pulpcms.design.Rgb { r: 255, g: 0, b: 0 }),
+        "green" => .Some(pulpcms.design.Rgb { r: 0, g: 128, b: 0 }),
+        "blue" => .Some(pulpcms.design.Rgb { r: 0, g: 0, b: 255 }),
+        "navy" => .Some(pulpcms.design.Rgb { r: 0, g: 0, b: 128 }),
+        "gray" | "grey" => .Some(pulpcms.design.Rgb { r: 128, g: 128, b: 128 }),
+        "silver" => .Some(pulpcms.design.Rgb { r: 192, g: 192, b: 192 }),
+        "yellow" => .Some(pulpcms.design.Rgb { r: 255, g: 255, b: 0 }),
+        "orange" => .Some(pulpcms.design.Rgb { r: 255, g: 165, b: 0 }),
+        "purple" => .Some(pulpcms.design.Rgb { r: 128, g: 0, b: 128 }),
+        "teal" => .Some(pulpcms.design.Rgb { r: 0, g: 128, b: 128 }),
+        "maroon" => .Some(pulpcms.design.Rgb { r: 128, g: 0, b: 0 }),
+        "olive" => .Some(pulpcms.design.Rgb { r: 128, g: 128, b: 0 }),
+        _ => .None,
+    }
+}
+
+priv fn parse_u8_channel(tok: str) -> Option<u8> {
+    let t = std.text.trim(tok)
+    if t.is_empty() { return .None }
+    if t.ends_with("%") {
+        let pct = try { std.num.parse_u64(slice_str(t, 0, t.len() - 1))? } catch { _ => return .None }
+        if pct > 100 { return .None }
+        return .Some(((pct * 255 + 50) / 100).to_u8())
+    }
+    let n = try { std.num.parse_u64(t)? } catch { _ => return .None }
+    if n > 255 { return .None }
+    .Some(n.to_u8())
+}
+
+priv fn parse_rgb_fn(inner: str) -> Option<pulpcms.design.Rgb> {
+    let core = std.text.trim(slice_str(inner, 0, std.text.find_byte_in(inner, 0, inner.len(), 47)))
+    let sep = if core.contains(",") { "," } else { " " }
+    let parts = Vec.new<str>()
+    for p in std.text.split(core, sep) {
+        let pt = std.text.trim(p)
+        if !pt.is_empty() { parts.push(pt) }
+    }
+    if parts.len() < 3 { return .None }
+    if parts.len() >= 4 {
+        let a = std.text.trim(parts[3])
+        if a == "0" || a == "0.0" || a == "0%" { return .None }
+    }
+    .Some(pulpcms.design.Rgb { r: parse_u8_channel(parts[0])?, g: parse_u8_channel(parts[1])?, b: parse_u8_channel(parts[2])? })
+}
+
+priv fn resolve_css_var(t: str, vars: Map<str, str>, depth: u64) -> Option<pulpcms.design.Rgb> {
+    let inner = std.text.trim(slice_str(t, 4, t.len() - 1))
+    let comma = std.text.find_byte_in(inner, 0, inner.len(), 44)
+    let resolved: Option<str> = try { .Some(vars.get(std.text.trim(slice_str(inner, 0, comma)))?.clone()) } catch { _ => .None }
+    match resolved {
+        .Some(val) => match parse_css_colour_depth(val, vars, depth + 1) { .Some(c) => return .Some(c), .None => () },
+        .None => (),
+    }
+    if comma < inner.len() { return parse_css_colour_depth(slice_str(inner, comma + 1, inner.len()), vars, depth + 1) }
+    .None
+}
+
+priv fn parse_hex_colour_css(t: str) -> Option<pulpcms.design.Rgb> {
+    if t.len() == 5 {
+        if hex_val(t.byte(4)) == 0 { return .None }
+        return try { .Some(pulpcms.design.parse_hex_colour(slice_str(t, 0, 4))?) } catch { _ => .None }
+    }
+    if t.len() == 9 {
+        if hex_val(t.byte(7)) == 0 && hex_val(t.byte(8)) == 0 { return .None }
+        return try { .Some(pulpcms.design.parse_hex_colour(slice_str(t, 0, 7))?) } catch { _ => .None }
+    }
+    try { .Some(pulpcms.design.parse_hex_colour(t)?) } catch { _ => .None }
+}
+
+priv fn parse_css_colour_depth(raw: str, vars: Map<str, str>, depth: u64) -> Option<pulpcms.design.Rgb> {
+    if depth > 6 { return .None }
+    let t = std.text.trim(raw)
+    if t.is_empty() { return .None }
+    let low = std.text.ascii_lower_str(t)
+    if low == "transparent" || low == "inherit" || low == "initial" || low == "currentcolor" { return .None }
+    if low.starts_with("var(") && t.ends_with(")") { return resolve_css_var(t, vars, depth) }
+    if t.byte(0) == 35 { return parse_hex_colour_css(t) }
+    if (low.starts_with("rgb(") || low.starts_with("rgba(")) && t.ends_with(")") {
+        return parse_rgb_fn(slice_str(t, std.text.find_byte_in(t, 0, t.len(), 40) + 1, t.len() - 1))
+    }
+    named_css_colour(low)
+}
+
+/// Parses a CSS colour token (`#rgb`, `#rrggbb`, `rgb()`, `rgba()`, named, or `var(--x, fallback)`).
+pub fn parse_css_colour(raw: str, vars: Map<str, str>) -> Option<pulpcms.design.Rgb> {
+    parse_css_colour_depth(raw, vars, 0)
+}
+
+priv fn strip_important(val: str) -> str {
+    let t = std.text.trim(val)
+    if std.text.ascii_lower_str(t).ends_with("!important") { return std.text.trim(slice_str(t, 0, t.len() - 10)) }
+    t
+}
+
+/// Extracts CSS custom property declarations (`--name: value;`) from a stylesheet.
+pub fn parse_css_custom_properties(css: str) -> Map<str, str> {
+    let clean = strip_css_comments(css)
+    let vars = Map.new<str, str>()
+    let i: u64 = 0
+    while i < clean.len() {
+        let open = std.text.find_byte_in(clean, i, clean.len(), 123)
+        if open >= clean.len() { break }
+        let close = std.text.find_byte_in(clean, open + 1, clean.len(), 125)
+        for decl in std.text.split(slice_str(clean, open + 1, close), ";") {
+            let colon = std.text.find_byte_in(decl, 0, decl.len(), 58)
+            if colon < decl.len() {
+                let k = std.text.trim(slice_str(decl, 0, colon))
+                if k.starts_with("--") && k.len() > 2 {
+                    let _ = vars.insert(k, strip_important(slice_str(decl, colon + 1, decl.len())))
+                }
+            }
+        }
+        i = if close < clean.len() { close + 1 } else { clean.len() }
+    }
+    vars
+}
+
+priv fn is_large_css_text(font_size: str, font_weight: str) -> bool {
+    let low = std.text.ascii_lower_str(std.text.trim(font_size))
+    let num_end: u64 = 0
+    while num_end < low.len() && (is_ascii_digit(low.byte(num_end)) || low.byte(num_end) == 46) { num_end = num_end + 1 }
+    let px: f64 = if num_end == 0 { 16.0 } else {
+        let n = try { std.num.parse_f64(slice_str(low, 0, num_end))? } catch { _ => 16.0 }
+        let unit = std.text.trim(slice_str(low, num_end, low.len()))
+        if unit == "rem" || unit == "em" { n * 16.0 } else if unit == "pt" { n * 1.3333333333 } else { n }
+    }
+    if px >= 24.0 { return true }
+    let fw = std.text.ascii_lower_str(std.text.trim(font_weight))
+    (fw == "bold" || fw == "bolder" || fw == "700" || fw == "800" || fw == "900") && px >= 18.66
+}
+
+priv fn eval_rule_contrast(
+    path: str, selector: str, block: str, vars: Map<str, str>, require_aaa: bool, mut out: Vec<ContrastIssue>,
+) {
+    let fg_raw = ""
+    let bg_raw = ""
+    let font_size = ""
+    let font_weight = ""
+    for decl in std.text.split(block, ";") {
+        let colon = std.text.find_byte_in(decl, 0, decl.len(), 58)
+        if colon >= decl.len() { continue }
+        let prop = std.text.ascii_lower_str(std.text.trim(slice_str(decl, 0, colon)))
+        let val = strip_important(slice_str(decl, colon + 1, decl.len()))
+        if prop == "color" { fg_raw = val }
+        else if prop == "background-color" { bg_raw = val }
+        else if prop == "background" && bg_raw.is_empty() { bg_raw = val }
+        else if prop == "font-size" { font_size = val }
+        else if prop == "font-weight" { font_weight = val }
+    }
+    if fg_raw.is_empty() || bg_raw.is_empty() { return () }
+    let fg = match parse_css_colour(fg_raw, vars) { .Some(c) => c, .None => return () }
+    let bg = match parse_css_colour(bg_raw, vars) { .Some(c) => c, .None => return () }
+    let large = is_large_css_text(font_size, font_weight)
+    let ratio = pulpcms.design.contrast_ratio(fg, bg)
+    let level = classify_wcag_level(ratio, large)
+    let fails_gate = if require_aaa { level != WcagLevel.Aaa } else { level == WcagLevel.Fail || level == WcagLevel.AaLarge }
+    if fails_gate {
+        out.push(ContrastIssue {
+            path: path.clone(), selector: std.text.trim(selector), fg: fg_raw, bg: bg_raw, ratio, large_text: large, level,
+        })
+    }
+}
+
+/// Parses CSS rule blocks and reports colour pairs failing WCAG AA (or AAA when `require_aaa` is true).
+pub fn audit_css_contrast(path: str, css: str, require_aaa: bool) -> Vec<ContrastIssue> {
+    let clean = strip_css_comments(css)
+    let vars = parse_css_custom_properties(clean)
+    let issues = Vec.new<ContrastIssue>()
+    let i: u64 = 0
+    while i < clean.len() {
+        let open = std.text.find_byte_in(clean, i, clean.len(), 123)
+        if open >= clean.len() { break }
+        let selector = std.text.trim(slice_str(clean, i, open))
+        if selector.starts_with("@media") || selector.starts_with("@supports") || selector.starts_with("@layer") {
+            i = open + 1; continue
+        }
+        let close = std.text.find_byte_in(clean, open + 1, clean.len(), 125)
+        eval_rule_contrast(path, selector, slice_str(clean, open + 1, close), vars, require_aaa, mut issues)
+        i = if close < clean.len() { close + 1 } else { clean.len() }
+    }
+    issues
+}
+
+/// Concatenates the contents of all `<style>...</style>` elements inside an HTML document.
+pub fn extract_inline_styles(html: str) -> str {
+    let low = std.text.ascii_lower_str(html)
+    let out = std.text.Builder.new()
+    let pos: u64 = 0
+    while pos < low.len() {
+        let start = find_substr(low, "<style", pos)
+        if start >= low.len() { break }
+        let gt = std.text.find_byte_in(html, start, html.len(), 62)
+        if gt >= html.len() { break }
+        let end = find_substr(low, "</style>", gt + 1)
+        out.push_line(slice_str(html, gt + 1, end))
+        pos = if end < low.len() { end + 8 } else { low.len() }
+    }
+    out.finish()
+}
+
+priv fn read_attr_val(tag_src: str, start: u64) -> (str, u64) {
+    let i = start
+    while i < tag_src.len() && is_ws_byte(tag_src.byte(i)) { i = i + 1 }
+    if i < tag_src.len() && (tag_src.byte(i) == 34 || tag_src.byte(i) == 39) {
+        let end = std.text.find_byte_in(tag_src, i + 1, tag_src.len(), tag_src.byte(i))
+        return (slice_str(tag_src, i + 1, end), if end < tag_src.len() { end + 1 } else { tag_src.len() })
+    }
+    let vs = i
+    while i < tag_src.len() && !is_ws_byte(tag_src.byte(i)) && tag_src.byte(i) != 62 { i = i + 1 }
+    (slice_str(tag_src, vs, i), i)
+}
+
+priv fn get_tag_attr(tag_src: str, attr_name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(tag_src)
+    let target = std.text.ascii_lower_str(attr_name)
+    let i: u64 = 0
+    while i < low.len() {
+        while i < low.len() && is_ws_byte(low.byte(i)) { i = i + 1 }
+        if i >= low.len() || low.byte(i) == 62 || low.byte(i) == 47 { break }
+        let ns = i
+        while i < low.len() && is_ident_char(low.byte(i)) { i = i + 1 }
+        let name = slice_str(low, ns, i)
+        while i < low.len() && is_ws_byte(low.byte(i)) { i = i + 1 }
+        if i < low.len() && low.byte(i) == 61 {
+            let (val, next_i) = read_attr_val(tag_src, i + 1)
+            i = next_i
+            if name == target { return .Some(val) }
+        } else if name == target { return .Some("") }
+    }
+    .None
+}
+
+priv fn for_each_tag_open(html: str, tag_name: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(html)
+    let needle = "<${std.text.ascii_lower_str(tag_name)}"
+    let tags = Vec.new<str>()
+    let pos: u64 = 0
+    while pos < low.len() {
+        let start = find_substr(low, needle, pos)
+        if start >= low.len() { break }
+        let after = start + needle.len()
+        if after < low.len() && !is_ws_byte(low.byte(after)) && low.byte(after) != 62 && low.byte(after) != 47 {
+            pos = after; continue
+        }
+        let gt = std.text.find_byte_in(html, after, html.len(), 62)
+        if gt >= html.len() { break }
+        tags.push(slice_str(html, after, gt))
+        pos = gt + 1
+    }
+    tags
+}
+
+priv fn normalise_local_target(page_rel: str, raw_target: str) -> Option<str> {
+    let t = std.text.trim(raw_target)
+    if t.is_empty() || t.starts_with("#") { return .None }
+    let low = std.text.ascii_lower_str(t)
+    if pulpcms.content.is_http_url(low) || low.starts_with("mailto:") || low.starts_with("tel:") || low.starts_with("data:") { return .None }
+    let clean = slice_str(t, 0, std.text.find_byte_in(t, 0, std.text.find_byte_in(t, 0, t.len(), 63), 35))
+    if clean.is_empty() { return .None }
+    if clean.starts_with("/") {
+        let s = slice_str(clean, 1, clean.len())
+        return .Some(if s.is_empty() { "index.html" } else { s })
+    }
+    let last_slash: u64 = 0
+    let has_slash = false
+    for i in 0..page_rel.len() { if page_rel.byte(i) == 47 { last_slash = i; has_slash = true } }
+    let dir = if has_slash { slice_str(page_rel, 0, last_slash) } else { "" }
+    let joined = if dir.is_empty() { clean } else { "${dir}/${clean}" }
+    .Some(if joined.starts_with("./") { slice_str(joined, 2, joined.len()) } else { joined })
+}
+
+priv fn check_ref_target(page_rel: str, raw: str, rule: str, known: Set<str>, mut out: Vec<GateFinding>) {
+    let low = std.text.ascii_lower_str(std.text.trim(raw))
+    if low.starts_with("javascript:") || low.starts_with("vbscript:") {
+        push_f(mut out, .Links, .Error, page_rel, "unsafe-uri-scheme", "unsafe URI scheme in '${raw}'")
+        return ()
+    }
+    if raw.contains("..") || raw.contains("\\") {
+        push_f(mut out, .Links, .Error, page_rel, "unsafe-ref-path", "traversal or backslash in '${raw}'")
+        return ()
+    }
+    match normalise_local_target(page_rel, raw) {
+        .Some(local) => {
+            let clean = if local.ends_with("/") && local.len() > 1 { slice_str(local, 0, local.len() - 1) } else { local }
+            if !known.contains(clean) && !known.contains("${clean}/index.html") && !known.contains("${clean}.html") {
+                push_f(mut out, .Links, .Error, page_rel, rule, "missing target '${raw}' (resolved '${clean}')")
+            }
+        }
+        .None => (),
+    }
+}
+
+priv fn has_meta_attr(metas: [str], key: str, val: str) -> bool {
+    for m in metas {
+        if match get_tag_attr(m, key) { .Some(v) => std.text.ascii_lower_str(std.text.trim(v)) == val, .None => false } {
+            if match get_tag_attr(m, "content") { .Some(c) => !std.text.trim(c).is_empty(), .None => false } { return true }
+        }
+    }
+    false
+}
+
+priv fn check_json_ld_payload(page_rel: str, payload: str, mut out: Vec<GateFinding>) {
+    if payload.is_empty() || !payload.starts_with("{") || !payload.ends_with("}") {
+        push_f(mut out, .Seo, .Error, page_rel, "json-ld-invalid", "JSON-LD block must be a valid JSON object")
+    }
+    let pl = std.text.ascii_lower_str(payload)
+    if pl.contains("<script") || pl.contains("</script") {
+        push_f(mut out, .Seo, .Error, page_rel, "json-ld-unescaped", "raw <script> token inside JSON-LD payload")
+    }
+    let i: u64 = 0
+    while i + 2 < payload.len() {
+        if payload.byte(i) == 226 && payload.byte(i + 1) == 128 && (payload.byte(i + 2) == 168 || payload.byte(i + 2) == 169) {
+            push_f(mut out, .Seo, .Error, page_rel, "json-ld-line-sep", "raw U+2028/U+2029 inside JSON-LD payload")
+            break
+        }
+        i = i + 1
+    }
+}
+
+priv fn audit_json_ld_blocks(page_rel: str, html: str, mut out: Vec<GateFinding>) {
+    let low = std.text.ascii_lower_str(html)
+    let pos: u64 = 0
+    while pos < low.len() {
+        let start = find_substr(low, "<script", pos)
+        if start >= low.len() { break }
+        let gt = std.text.find_byte_in(html, start, html.len(), 62)
+        if gt >= html.len() { break }
+        let end = find_substr(low, "</script>", gt + 1)
+        let is_ld = match get_tag_attr(slice_str(html, start + 7, gt), "type") {
+            .Some(t) => std.text.ascii_lower_str(std.text.trim(t)) == "application/ld+json",
+            .None => false,
+        }
+        if is_ld { check_json_ld_payload(page_rel, std.text.trim(slice_str(html, gt + 1, end)), mut out) }
+        pos = if end < low.len() { end + 9 } else { low.len() }
+    }
+}
+
+priv fn audit_seo_meta(page_rel: str, html: str, mut out: Vec<GateFinding>) {
+    let metas = for_each_tag_open(html, "meta")
+    if !has_meta_attr(metas, "name", "description") { push_f(mut out, .Seo, .Error, page_rel, "meta-description", "missing <meta name=\"description\">") }
+    let has_can = false
+    for ln in for_each_tag_open(html, "link") {
+        let is_can = match get_tag_attr(ln, "rel") { .Some(r) => std.text.ascii_lower_str(std.text.trim(r)) == "canonical", .None => false }
+        if is_can && match get_tag_attr(ln, "href") { .Some(h) => pulpcms.content.is_http_url(h), .None => false } { has_can = true }
+    }
+    if !has_can { push_f(mut out, .Seo, .Error, page_rel, "canonical", "missing valid absolute canonical link") }
+    if !has_meta_attr(metas, "property", "og:title") || !has_meta_attr(metas, "property", "og:description")
+        || !has_meta_attr(metas, "property", "og:url") || !has_meta_attr(metas, "property", "og:type") {
+        push_f(mut out, .Seo, .Error, page_rel, "opengraph", "missing required og:title/description/url/type meta tags")
+    }
+    if !has_meta_attr(metas, "name", "twitter:card") || !has_meta_attr(metas, "name", "twitter:title") || !has_meta_attr(metas, "name", "twitter:description") {
+        push_f(mut out, .Seo, .Error, page_rel, "twitter-card", "missing required twitter:card/title/description meta tags")
+    }
+    if find_substr_ci(html, "application/ld+json", 0) >= html.len() { push_f(mut out, .Seo, .Warning, page_rel, "json-ld-missing", "missing JSON-LD structured data") }
+    audit_json_ld_blocks(page_rel, html, mut out)
+}
+
+/// Audits a single HTML page for a11y, broken links/images, SEO meta, JSON-LD safety, and inline CSS contrast.
+pub fn audit_html_page(page_rel: str, html: str, known: Set<str>, require_aaa: bool, mut out: Vec<GateFinding>) {
+    let html_tags = for_each_tag_open(html, "html")
+    let has_lang = html_tags.len() > 0 && match get_tag_attr(html_tags[0], "lang") { .Some(v) => !std.text.trim(v).is_empty(), .None => false }
+    if !has_lang { push_f(mut out, .A11y, .Error, page_rel, "html-lang", "missing non-empty lang attribute on <html>") }
+    if find_substr_ci(html, "<main", 0) >= html.len() { push_f(mut out, .A11y, .Warning, page_rel, "landmark-main", "missing <main> landmark") }
+    if for_each_tag_open(html, "h1").is_empty() { push_f(mut out, .A11y, .Warning, page_rel, "heading-h1", "page is missing an <h1> heading") }
+    for img in for_each_tag_open(html, "img") {
+        if match get_tag_attr(img, "alt") { .Some(_) => false, .None => true } { push_f(mut out, .A11y, .Error, page_rel, "img-alt", "<img> missing alt attribute") }
+        match get_tag_attr(img, "src") {
+            .Some(src) => check_ref_target(page_rel, src, "broken-image", known, mut out),
+            .None => push_f(mut out, .Links, .Error, page_rel, "img-src", "<img> missing src attribute"),
+        }
+    }
+    for link in for_each_tag_open(html, "a") {
+        match get_tag_attr(link, "href") { .Some(href) => check_ref_target(page_rel, href, "broken-link", known, mut out), .None => () }
+    }
+    let lvl = if require_aaa { "AAA" } else { "AA" }
+    for issue in audit_css_contrast(page_rel, extract_inline_styles(html), require_aaa) {
+        push_f(mut out, .Contrast, .Error, page_rel, "wcag-contrast", "${issue.selector} (${issue.fg} on ${issue.bg}) fails WCAG ${lvl}")
+    }
+    if page_rel != "404.html" { audit_seo_meta(page_rel, html, mut out) }
+}
