@@ -55,7 +55,7 @@ priv fn ensure_no_symlink(path: str) -> bool needs { std.sys.Fs } fails { BuildE
 }
 
 priv fn reject_symlink_chain(root: str, rel_path: str) needs { std.sys.Fs } fails { BuildError } {
-    let _ = ensure_no_symlink(root)?
+    if !root.is_empty() { let _ = ensure_no_symlink(root)? }
     if rel_path.is_empty() { return () }
     let seg_start: u64 = 0
     while seg_start < rel_path.len() {
@@ -268,6 +268,20 @@ priv fn emit_hygiene_suite(
     emitted.len() - before
 }
 
+priv fn load_design_tokens(ds: pulpcms.config.DesignSystem) -> pulpcms.design.TokenSet needs { std.sys.Fs } fails { BuildError } {
+    let base = pulpcms.design.apply_design_system_defaults(pulpcms.design.TokenSet {}, ds)
+    if ds.styles_path.is_empty() { return base }
+    require_safe_path(ds.styles_path)?
+    reject_symlink_chain("", ds.styles_path)?
+    let raw = try { std.sys.Fs.read_text(ds.styles_path)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: ds.styles_path.clone(), message: "failed to read design tokens file" }
+        std.Malformed { .. } => fail .Design { message: "invalid UTF-8 in design tokens file" }
+    }
+    try { pulpcms.design.apply_tokens_override(base, raw)? } catch {
+        e => fail .Design { message: "${e}" }
+    }
+}
+
 /// Compiles a single site into its configured `output_dir` with full web-hygiene and AI-discovery outputs.
 pub fn compile_site(
     manifest: pulpcms.config.Manifest,
@@ -284,7 +298,7 @@ pub fn compile_site(
     let ds = try { pulpcms.config.resolve_design(manifest, site_id)? } catch {
         e => fail .Design { message: "${e}" }
     }
-    let tokens = pulpcms.design.apply_design_system_defaults(pulpcms.design.TokenSet {}, ds)
+    let tokens = load_design_tokens(ds)?
     let graph = try { pulpcms.content.build_site_graph(site.content_dir, site.assets_dir)? } catch {
         pulpcms.content.ContentError.SymlinkRefused { path } => fail .SymlinkRefused { path }
         pulpcms.content.ContentError.UnsafePath { path } => fail .UnsafePath { path }

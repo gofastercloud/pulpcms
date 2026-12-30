@@ -1,0 +1,148 @@
+namespace pulpcms.build
+
+test "loads design tokens from styles_path into compiled HTML 404 and manifest" {
+    let manifest_raw = r#"
+[workspace]
+name = "obsidian-web"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+
+[design]
+theme = "default"
+styles_path = "design/tokens.toml"
+palette = "slate"
+font_body = "Inter, sans-serif"
+
+[sites.main]
+title = "Obsidian Studio"
+base_url = "https://obsidian.example"
+deploy_target = "cloudflare_pages"
+"#
+    let tokens_raw = r##"
+[meta]
+name = "obsidian"
+
+[colours]
+bg = "#07080B"
+surface = "#111318"
+text = "#F4F4F5"
+text_muted = "#A1A1AA"
+accent = "#BE123C"
+accent_ink = "#FFFFFF"
+border = "#27272A"
+"##
+    let home_md = r#"---
+title: Obsidian Home
+slug: index
+date: 2026-12-30
+status: published
+description: Dark obsidian design token regression test.
+---
+# Obsidian
+"#
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("design")?
+        std.sys.write_text("content/index.md", home_md)?
+        std.sys.write_text("design/tokens.toml", tokens_raw)?
+
+        let report = compile_site(manifest, "main", HygieneConfig {})?
+        assert(report.pages_written == 1)
+
+        let index_html = std.sys.Fs.read_text("dist/index.html")?
+        assert(index_html.contains("#07080B"))
+        assert(index_html.contains("#BE123C"))
+        assert(index_html.contains("${pulpcms.design.pulp_var("bg")}: #07080B;"))
+        assert(index_html.contains("${pulpcms.design.pulp_var("accent")}: #BE123C;"))
+        assert(index_html.contains("Inter, sans-serif"))
+        assert(!index_html.contains("#1d4ed8"))
+
+        let not_found = std.sys.Fs.read_text("dist/404.html")?
+        assert(not_found.contains("#07080B"))
+        assert(not_found.contains("#BE123C"))
+
+        let wm = std.sys.Fs.read_text("dist/manifest.webmanifest")?
+        assert(wm.contains("\"background_color\": \"#07080B\""))
+        assert(wm.contains("\"theme_color\": \"#BE123C\""))
+    }
+}
+
+test "fails closed on missing symlinked or invalid styles_path tokens" {
+    let manifest_raw = r#"
+[design]
+styles_path = "design/tokens.toml"
+
+[sites.main]
+title = "Obsidian"
+base_url = "https://obsidian.example"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+"#
+    let home_md = "---\ntitle: Home\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Test.\n---\n# Hi\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.write_text("content/index.md", home_md)?
+
+        let e_miss = try { let _ = compile_site(manifest, "main", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.IoError { path: "design/tokens.toml", .. })
+            "ok"
+        }}
+        assert(e_miss == "ok")
+
+        std.sys.Fs.make_dir_all("design")?
+        std.sys.write_text("design/tokens.toml", "[colours]\naccent = \"not-a-hex\"\n")?
+        let e_bad = try { let _ = compile_site(manifest, "main", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.Design { .. })
+            "ok"
+        }}
+        assert(e_bad == "ok")
+
+        std.sys.Fs.make_dir_all("real_design")?
+        std.sys.write_text("real_design/tokens.toml", "[colours]\nbg = \"#07080B\"\n")?
+        let sym_manifest = pulpcms.config.parse_manifest(
+            "[design]\nstyles_path = \"sym_design/tokens.toml\"\n[sites.main]\ntitle = \"S\"\nbase_url = \"https://s.example\"\n",
+        )?
+        std.sys.Fs.symlink("real_design", "sym_design")?
+        let e_sym_dir = try { let _ = compile_site(sym_manifest, "main", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.SymlinkRefused { path: "sym_design" })
+            "ok"
+        }}
+        assert(e_sym_dir == "ok")
+    }
+}
+
+test "applies per-site styles_path override over shared design tokens" {
+    let manifest_raw = r#"
+[design]
+styles_path = "design/shared.toml"
+
+[sites.docs]
+title = "Docs"
+base_url = "https://docs.example"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+
+[sites.docs.design]
+styles_path = "design/docs.toml"
+"#
+    let home_md = "---\ntitle: Docs\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Docs.\n---\n# Docs\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("design")?
+        std.sys.write_text("content/index.md", home_md)?
+        std.sys.write_text("design/shared.toml", "[colours]\nbg = \"#ffffff\"\naccent = \"#1d4ed8\"\n")?
+        std.sys.write_text("design/docs.toml", "[colours]\nbg = \"#07080B\"\naccent = \"#BE123C\"\n")?
+
+        let _ = compile_site(manifest, "docs", HygieneConfig {})?
+        let html = std.sys.Fs.read_text("dist/index.html")?
+        assert(html.contains("#07080B"))
+        assert(html.contains("#BE123C"))
+        assert(!html.contains("#1d4ed8"))
+    }
+}

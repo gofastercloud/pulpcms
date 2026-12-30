@@ -296,3 +296,18 @@ components_dir = "custom_docs"
         assert(e_sym == DesignError.SymlinkRefused { path: "sym_theme/tokens.toml" })
     }
 }
+
+test "applies tokens.toml overrides on top of palette presets and accepts colors alias" {
+    let ds = pulpcms.config.DesignSystem { palette: "slate", font_body: "Inter, sans-serif" }
+    let base = apply_design_system_defaults(TokenSet {}, ds)
+    let raw = r##"
+[colors]
+bg = "#07080B"
+accent = "#BE123C"
+"##
+    let merged = apply_tokens_override(base, raw)?
+    assert(merged.colours.bg == "#07080B")
+    assert(merged.colours.accent == "#BE123C")
+    assert(merged.colours.accent_ink == "#f8fafc")
+    assert(merged.typography.font_body == "Inter, sans-serif")
+}

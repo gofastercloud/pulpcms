@@ -306,6 +306,13 @@ priv fn slice_utf8(raw: str, lo: u64, hi: u64, line: u64) -> str fails { DesignE
 }
 
 /// Applies a `tokens.toml` document onto `base`, failing closed on invalid syntax, keys, or colours.
+///
+/// Supported sections and keys (every value must be a quoted string):
+/// - `[meta]`: `name`
+/// - `[colours]` (alias `[colors]`): `bg`, `surface`, `surface_alt`, `text`, `text_muted`, `accent`, `accent_ink`, `border`
+/// - `[typography]`: `font_heading`, `font_body`, `font_mono`, `scale_base`, `scale_ratio`
+/// - `[spacing]`: `unit`, `radius_sm`, `radius_md`, `radius_lg`, `container_max`
+/// - `[motion]`: `duration_fast`, `duration_base`, `easing`
 pub fn apply_tokens_override(base: TokenSet, toml_text: str) -> TokenSet fails { DesignError } {
     let tokens = base.clone()
     let seen_keys = Set.new<str>()
