@@ -1,0 +1,438 @@
+namespace pulpcms.specialists
+
+// JSON serialisers and deterministic structural rubric evaluators wired to `pulpcms.gate`.
+
+priv fn push_str_array(mut out: std.bytes.Bytes, key: str, items: [str], comma: bool) {
+    if comma { out.push_str(", ") }
+    out.push_str("\"${key}\": [")
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push_str(", ") }
+        std.json.push_str(mut out, items[i])
+        i = i + 1
+    }
+    out.push_str("]")
+}
+
+/// Serialises a complete specialist rubric pack as deterministic JSON.
+pub fn pack_to_json(pack: SpecialistPack) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "slug", pack.slug, false)
+    pulpcms.media.push_json_field(mut out, "title", pack.title, true)
+    pulpcms.media.push_json_field(mut out, "role", pack.role, true)
+    pulpcms.media.push_json_field(mut out, "summary", pack.summary, true)
+    pulpcms.media.push_json_field(mut out, "system_prompt", pack.system_prompt, true)
+    pulpcms.media.push_json_u64(mut out, "max_score", pack.max_score, true)
+    out.push_str(", \"criteria\": [")
+    let i: u64 = 0
+    while i < pack.criteria.len() {
+        let cr = pack.criteria[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "id", cr.id, false)
+        pulpcms.media.push_json_field(mut out, "label", cr.label, true)
+        pulpcms.media.push_json_u64(mut out, "weight", cr.weight, true)
+        pulpcms.media.push_json_field(mut out, "prompt", cr.prompt, true)
+        pulpcms.media.push_json_field(mut out, "pass_signal", cr.pass_signal, true)
+        pulpcms.media.push_json_field(mut out, "fail_signal", cr.fail_signal, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]")
+    push_str_array(mut out, "checklist", pack.checklist, true)
+    out.push_str(", \"output_schema\": ${pack.output_schema}}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+/// Serialises a compact index of all six bundled specialist rubric packs as JSON.
+pub fn packs_summary_json() -> str {
+    let packs = bundled_packs()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"specialists\": [")
+    let i: u64 = 0
+    while i < packs.len() {
+        let p = packs[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "slug", p.slug, false)
+        pulpcms.media.push_json_field(mut out, "title", p.title, true)
+        pulpcms.media.push_json_field(mut out, "role", p.role, true)
+        pulpcms.media.push_json_field(mut out, "summary", p.summary, true)
+        pulpcms.media.push_json_u64(mut out, "criteria_count", p.criteria.len(), true)
+        pulpcms.media.push_json_u64(mut out, "max_score", p.max_score, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"specialists\": []}" }
+}
+
+priv fn score_item(move id: str, weight: u64, ok: bool, move pass_note: str, move fail_note: str) -> CriterionScore {
+    let score: u64 = if ok { weight } else { 0 }
+    CriterionScore { criterion_id: id, score, note: if ok { pass_note } else { fail_note } }
+}
+
+priv fn join_str_list(items: [str]) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(items[i])
+        i = i + 1
+    }
+    out.finish()
+}
+
+priv fn collect_all_leaks(text: str, is_html: bool) -> Vec<str> {
+    let plain = if is_html { pulpcms.gate.strip_html_to_text(text) } else { text }
+    let leaks = Vec.new<str>()
+    for h in pulpcms.gate.find_draft_leaks(plain) { leaks.push("draft:${h}") }
+    for h in pulpcms.gate.find_insider_leaks(plain) { leaks.push("insider:${h}") }
+    if is_html {
+        for h in pulpcms.gate.find_title_header_h1_leaks(text) { leaks.push("zone1:${h}") }
+    } else if pulpcms.gate.has_pure_blood_in_markdown_h1(text) {
+        leaks.push("zone1:h1:pure-blood")
+    }
+    leaks
+}
+
+priv fn css_for_target(text: str, is_html: bool) -> str {
+    if is_html { pulpcms.gate.extract_inline_styles(text) } else { text }
+}
+
+priv fn score_content(text: str) -> Vec<CriterionScore> {
+    let is_html = pulpcms.gate.is_html_doc(text)
+    let slop = if is_html { pulpcms.gate.analyse_html_slop(text, 20) } else { pulpcms.gate.analyse_slop(text, 20) }
+    let leaks = collect_all_leaks(text, is_html)
+    let us_words = pulpcms.gate.find_us_spellings(text)
+    let (has_lang, _, lang) = if is_html { pulpcms.gate.has_html_lang_and_viewport(text) } else { (false, false, "") }
+    let lang_ok = !has_lang || std.text.ascii_lower_str(lang).starts_with("en-au")
+    let clarity_ok = slop.sentence_count >= 2 && slop.word_count >= 12 && (!is_html || pulpcms.gate.count_tag_open(text, "h1") <= 1)
+    let slop_score: u64 = if !leaks.is_empty() { 0 } else if slop.peak_score <= 20 && slop.passed { 30 } else if slop.peak_score <= 40 { 16 } else { 6 }
+    let slop_note = if !leaks.is_empty() {
+        "Leak(s) detected: ${join_str_list(leaks)}."
+    } else { "SlopTotal peak=${slop.peak_score}, avg=${slop.avg_score} (max 20)." }
+    let voice_ok = us_words.is_empty() && lang_ok && leaks.is_empty()
+    let voice_fail = if !us_words.is_empty() {
+        "Replace US spelling(s) with en-AU: ${join_str_list(us_words)}."
+    } else if !lang_ok {
+        "HTML lang='${lang}' must use en-AU."
+    } else { "Remove draft/insider leak(s): ${join_str_list(leaks)}." }
+    let ev_ok = pulpcms.gate.has_concrete_evidence(text) && pulpcms.gate.find_draft_leaks(if is_html { pulpcms.gate.strip_html_to_text(text) } else { text }).is_empty()
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("clarity", 25, clarity_ok, "Clear multi-sentence structure (${slop.word_count} words).", "Provide at least two clear sentences (>=12 words) and at most one <h1>."))
+    out.push(CriterionScore { criterion_id: "slop-free", score: slop_score, note: slop_note })
+    out.push(score_item("voice", 20, voice_ok, "Consistent en-AU spelling and zero draft/insider leaks.", voice_fail))
+    out.push(score_item("evidence", 25, ev_ok, "Concrete URLs, figures, or verified terms present.", "Add concrete figures, URLs, or licensed/standard references without draft reminders."))
+    out
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_alpha_byte(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_alpha_byte(b) || pulpcms.gate.is_ascii_digit(b) || b == 45 || b == 95
+}
+
+priv fn has_design_colour_token(val: str) -> bool {
+    let i: u64 = 0
+    while i < val.len() {
+        let prev_ok = i == 0 || !is_ident_byte(val.byte(i - 1))
+        if prev_ok && val.byte(i) == 35 {
+            let j = i + 1
+            while j < val.len() && is_hex_byte(val.byte(j)) { j = j + 1 }
+            let n = j - (i + 1)
+            if (n == 3 || n == 6 || n == 8) && (j >= val.len() || !is_ident_byte(val.byte(j))) { return true }
+        } else if prev_ok && i + 2 < val.len() && val.byte(i) == 45 && val.byte(i + 1) == 45 && is_alpha_byte(val.byte(i + 2)) {
+            let j = i + 3
+            while j < val.len() && (is_alpha_byte(val.byte(j)) || pulpcms.gate.is_ascii_digit(val.byte(j)) || val.byte(j) == 45) { j = j + 1 }
+            if val.byte(j - 1) != 45 && (j >= val.len() || !is_ident_byte(val.byte(j))) { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn is_descriptive_alt(raw: str) -> bool {
+    let t = std.text.trim(raw)
+    let low = std.text.ascii_lower_str(t)
+    if t.is_empty() || low == "image" || low == "hero" || low == "placeholder" || low == "alt" || low == "photo" || low == "banner" { return false }
+    let words: u64 = 0
+    for w in std.text.split(t, " ") {
+        let wt = std.text.trim(w)
+        if !wt.is_empty() {
+            let has_alnum = false
+            for k in 0..wt.len() { if is_alpha_byte(wt.byte(k)) || pulpcms.gate.is_ascii_digit(wt.byte(k)) { has_alnum = true; break } }
+            if has_alnum { words = words + 1 }
+        }
+    }
+    words >= 3
+}
+
+priv fn is_safe_asset_path_format(raw: str) -> bool {
+    let t = std.text.trim(raw)
+    if t.is_empty() || t.contains("..") || t.contains("\\") { return false }
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("javascript:") || low.starts_with("vbscript:") || low.starts_with("data:") { return false }
+    let clean = pulpcms.gate.slice_str(t, 0, std.text.find_byte_in(t, 0, std.text.find_byte_in(t, 0, t.len(), 63), 35))
+    let slash: u64 = 0; let dot: u64 = clean.len(); let i: u64 = 0
+    while i < clean.len() {
+        if clean.byte(i) == 47 { slash = i + 1 } else if clean.byte(i) == 46 { dot = i }
+        i = i + 1
+    }
+    if dot < slash || dot + 1 >= clean.len() { return false }
+    match pulpcms.media.parse_media_format(pulpcms.gate.slice_str(clean, dot + 1, clean.len())) { .Some(_) => true, .None => false }
+}
+
+priv fn parse_positive_u64(raw: str) -> bool {
+    let t = std.text.trim(raw)
+    !t.is_empty() && try { std.num.parse_u64(t)? > 0 } catch { _ => false }
+}
+
+priv fn parse_brief_kv_line(line: str) -> Option<(str, str)> {
+    let t = std.text.trim(line)
+    if t.is_empty() || t.starts_with("#") { return .None }
+    let c_pos = std.text.find_byte_in(t, 0, t.len(), 58)
+    let e_pos = std.text.find_byte_in(t, 0, t.len(), 61)
+    let sep = if c_pos < e_pos { c_pos } else { e_pos }
+    if sep == 0 || sep >= t.len() { return .None }
+    let raw_key = std.text.trim(pulpcms.gate.slice_str(t, 0, sep))
+    if raw_key.is_empty() { return .None }
+    for i in 0..raw_key.len() { if !is_ident_byte(raw_key.byte(i)) { return .None } }
+    let key = std.text.ascii_lower_str(raw_key).replace("-", "_")
+    let val = pulpcms.media.strip_outer_quotes(pulpcms.gate.slice_str(t, sep + 1, t.len()))
+    .Some((key, val))
+}
+
+priv fn eval_art_frontmatter(text: str, no_reuse: bool) -> (bool, bool, bool, bool) {
+    let specs = try { pulpcms.media.parse_image_specs(text, "brief.md")? } catch { _ => return (false, false, false, false) }
+    if specs.is_empty() { return (false, false, false, false) }
+    let slugs = Set.new<str>()
+    let dir_ok = no_reuse; let spec_ok = true; let alt_ok = true; let fmt_ok = no_reuse
+    for sp in specs {
+        if !slugs.insert(sp.slug.clone()) { dir_ok = false; fmt_ok = false }
+        if std.text.trim(sp.style).is_empty() || !(has_design_colour_token(sp.style) || has_design_colour_token(sp.prompt)) { dir_ok = false }
+        if !pulpcms.media.is_valid_aspect(sp.aspect) || sp.width == 0 || sp.height == 0 || std.text.trim(sp.negative_prompt).is_empty() { spec_ok = false }
+        if !is_descriptive_alt(sp.alt) { alt_ok = false }
+    }
+    (dir_ok, spec_ok, alt_ok, fmt_ok)
+}
+
+priv fn eval_art_kv_brief(text: str, no_reuse: bool) -> (bool, bool, bool, bool) {
+    let palette = ""; let style = ""; let lighting = ""; let aspect = ""
+    let width = ""; let height = ""; let neg = ""; let alt = ""
+    let has_fmt = false; let fmt_bad = false
+    for line in std.text.lines(text) {
+        let .Some((k, v)) = parse_brief_kv_line(line) else { continue }
+        if k == "palette" { palette = v }
+        else if k == "style" { style = v }
+        else if k == "lighting" { lighting = v }
+        else if k == "aspect" { aspect = v }
+        else if k == "width" { width = v }
+        else if k == "height" { height = v }
+        else if k == "negative_prompt" { neg = v }
+        else if k == "alt" { alt = v }
+        else if k == "format" {
+            has_fmt = true
+            match pulpcms.media.parse_media_format(v) { .Some(_) => (), .None => { fmt_bad = true } }
+        } else if k == "asset" || k == "src" || k == "path" {
+            has_fmt = true
+            if !is_safe_asset_path_format(v) { fmt_bad = true }
+        }
+    }
+    let pal = if !palette.is_empty() { palette } else { style }
+    let dir_ok = no_reuse && has_design_colour_token(pal) && (!lighting.is_empty() || (!palette.is_empty() && !style.is_empty()))
+    let spec_ok = pulpcms.media.is_valid_aspect(aspect) && parse_positive_u64(width) && parse_positive_u64(height) && !std.text.trim(neg).is_empty()
+    (dir_ok, spec_ok, is_descriptive_alt(alt), no_reuse && has_fmt && !fmt_bad)
+}
+
+priv fn score_art(text: str) -> Vec<CriterionScore> {
+    let is_html = pulpcms.gate.is_html_doc(text)
+    let hero_uses = pulpcms.gate.count_hub_hero_uses(text)
+    let no_reuse = hero_uses <= 1
+    let (img_count, miss_dims, bad_alt, bad_fmt) = pulpcms.gate.check_page_images(text)
+    let leaks = pulpcms.gate.find_draft_leaks(if is_html { pulpcms.gate.strip_html_to_text(text) } else { text })
+    let trimmed = std.text.trim(text)
+    let (b_dir, b_spec, b_alt, b_fmt) = if img_count > 0 { (no_reuse, miss_dims == 0, bad_alt == 0, no_reuse && bad_fmt == 0) }
+        else if trimmed.starts_with("---") || trimmed.starts_with("+++") { eval_art_frontmatter(text, no_reuse) }
+        else { eval_art_kv_brief(text, no_reuse) }
+    let dir_fail = if !no_reuse { "hub_hero.jpg reused ${hero_uses} times; assign a unique hero asset per slot/page." }
+        else { "Specify DESIGN.md palette tokens and lighting direction without reusing hub_hero.jpg." }
+    let spec_fail = if img_count > 0 { "${miss_dims} <img> tag(s) missing explicit positive width/height attributes." }
+        else { "Declare valid aspect ratio (e.g. 16:9), positive width/height, and non-empty negative_prompt." }
+    let alt_fail = if img_count > 0 { "${bad_alt} <img> tag(s) missing descriptive non-generic alt text." }
+        else { "Provide a concise, descriptive alt field (>=3 words)." }
+    let hy_fail = if !no_reuse { "Duplicate hub_hero.jpg reference (${hero_uses}x)." }
+        else if !leaks.is_empty() { "Remove draft leak(s): ${join_str_list(leaks)}." }
+        else { "Declare a valid format (webp/avif/png/jpg/svg) or safe asset path with zero traversal." }
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("direction", 30, b_dir, "Unique hero asset and art-direction rules verified (hub_hero.jpg uses=${hero_uses}).", dir_fail))
+    out.push(score_item("specificity", 25, b_spec, "Image dimensions or structured brief framing constraints verified.", spec_fail))
+    out.push(score_item("alt-text", 25, b_alt, "Descriptive alt text verified for all imagery.", alt_fail))
+    out.push(score_item("hygiene", 20, b_fmt && leaks.is_empty(), "Asset format, uniqueness, and leak hygiene passed.", hy_fail))
+    out
+}
+
+priv fn score_web_design(text: str) -> Vec<CriterionScore> {
+    let is_html = pulpcms.gate.is_html_doc(text)
+    let css = css_for_target(text, is_html)
+    let vars = pulpcms.gate.parse_css_custom_properties(css)
+    let contrast_issues = pulpcms.gate.audit_css_contrast("input.css", css, false)
+    let contrast_ok = !css.is_empty() && vars.len() > 0 && contrast_issues.is_empty()
+    let contrast_fail = if css.is_empty() {
+        "No stylesheet or <style> block provided for WCAG contrast verification."
+    } else if vars.len() == 0 {
+        "Define CSS custom property tokens (--pulp-*) for theme colours."
+    } else { "${contrast_issues.len()} CSS rule(s) fail WCAG AA contrast." }
+    let woff2_ok = pulpcms.gate.has_valid_woff2_font_face(css, if is_html { text } else { "" })
+    let wrap_ok = pulpcms.gate.has_code_overflow_wrap(css) && (!is_html || pulpcms.gate.count_blocking_scripts(text) == 0)
+    let wrap_fail = if !pulpcms.gate.has_code_overflow_wrap(css) {
+        "Missing :not(pre) > code { overflow-wrap: anywhere; } rule."
+    } else { "Remove render-blocking external <script src=...> elements." }
+    let light_ok = pulpcms.gate.has_light_theme_css(css)
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("contrast", 30, contrast_ok, "WCAG AA contrast passed with ${vars.len()} CSS custom properties.", contrast_fail))
+    out.push(score_item("typography", 25, woff2_ok, "Valid @font-face / preload .woff2 webfont declaration verified.", "Declare .woff2 @font-face source (or font preload) with no non-woff2-only blocks."))
+    out.push(score_item("wrap-overflow", 25, wrap_ok, "Inline code overflow-wrap: anywhere and zero blocking scripts verified.", wrap_fail))
+    out.push(score_item("light-theme", 20, light_ok, "@media (prefers-color-scheme: light) theme overrides verified.", "Add @media (prefers-color-scheme: light) token overrides or color-scheme: light."))
+    out
+}
+
+priv fn score_marketing(text: str) -> Vec<CriterionScore> {
+    let is_html = pulpcms.gate.is_html_doc(text)
+    let slop = if is_html { pulpcms.gate.analyse_html_slop(text, 20) } else { pulpcms.gate.analyse_slop(text, 20) }
+    let leaks = collect_all_leaks(text, is_html)
+    let has_pos = leaks.is_empty() && (!is_html || (pulpcms.gate.count_tag_open(text, "h1") == 1 && pulpcms.gate.has_eyebrow_above_h1(text))) && slop.word_count >= 20
+    let pos_fail = if !leaks.is_empty() {
+        "Remove draft/insider leak(s): ${join_str_list(leaks)}."
+    } else if is_html && !pulpcms.gate.has_eyebrow_above_h1(text) {
+        "Add a non-empty .pulp-eyebrow above a single <h1>."
+    } else { "Provide a clear positioning lead (>=20 words) with single <h1>." }
+    let cta_ok = slop.word_count >= 250 && (if is_html { pulpcms.gate.has_styled_pulp_btn_cta(text) } else { false })
+    let cta_fail = if slop.word_count < 250 {
+        "Only ${slop.word_count} words; marketing pages require >=250 words and a styled .pulp-btn CTA."
+    } else { "Add a safe <a class=\"pulp-btn ...\" href=\"...\"> CTA and eliminate unstyled link-only paragraphs." }
+    let cred_ok = pulpcms.gate.has_concrete_evidence(text) && leaks.is_empty()
+    let tone_ok = slop.passed && leaks.is_empty()
+    let tone_fail = if !leaks.is_empty() {
+        "Tone failed due to leak(s): ${join_str_list(leaks)}."
+    } else { "Trim hype/buzzwords (SlopTotal avg=${slop.avg_score}, peak=${slop.peak_score})." }
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("positioning", 30, has_pos, "Clear eyebrow, single <h1>, and leak-free positioning verified.", pos_fail))
+    out.push(score_item("cta", 25, cta_ok, "Depth (${slop.word_count} words) and styled .pulp-btn CTA verified.", cta_fail))
+    out.push(score_item("credibility", 25, cred_ok, "Concrete proof points verified with zero leaks.", "Include verifiable links, figures, or standards without draft placeholders."))
+    out.push(score_item("tone", 20, tone_ok, "SlopTotal discipline passed (avg=${slop.avg_score}, peak=${slop.peak_score}).", tone_fail))
+    out
+}
+
+priv fn score_visual_qa(text: str) -> Vec<CriterionScore> {
+    let broken_frags = pulpcms.gate.check_page_fragments(text)
+    let h1_count = pulpcms.gate.count_tag_open(text, "h1")
+    let main_count = pulpcms.gate.count_tag_open(text, "main")
+    let frag_ok = broken_frags == 0 && h1_count == 1 && main_count == 1
+    let frag_fail = if broken_frags > 0 {
+        "${broken_frags} broken #fragment link(s) missing matching id target."
+    } else { "Expected 1 <h1> (got ${h1_count}) and 1 <main> (got ${main_count})." }
+    let (_, miss_dims, bad_alt, _) = pulpcms.gate.check_page_images(text)
+    let dims_ok = miss_dims == 0 && bad_alt == 0
+    let (has_lang, has_vp, _) = pulpcms.gate.has_html_lang_and_viewport(text)
+    let skip_ok = pulpcms.gate.has_skip_link(text)
+    let a11y_ok = has_lang && has_vp && skip_ok
+    let a11y_fail = if !skip_ok {
+        "Missing .pulp-skip-link targeting an existing id (e.g. #main-content)."
+    } else { "Declare both <html lang=\"...\"> and <meta name=\"viewport\">." }
+    let fav_ok = pulpcms.gate.has_favicon_link(text)
+    let leaks = collect_all_leaks(text, true)
+    let low = std.text.ascii_lower_str(text)
+    let no_bad_js = !low.contains("javascript:") && !low.contains("cloudflareinsights") && !low.contains("beacon.min.js")
+    let safe_ok = fav_ok && no_bad_js && leaks.is_empty()
+    let safe_fail = if !fav_ok {
+        "Missing valid <link rel=\"icon\"> favicon declaration."
+    } else if !no_bad_js {
+        "Remove unsafe javascript: URIs or banned tracker beacons."
+    } else { "Remove draft/insider leak(s): ${join_str_list(leaks)}." }
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("fragments", 25, frag_ok, "Single <h1>, single <main>, and valid #fragment targets verified.", frag_fail))
+    out.push(score_item("media-dims", 25, dims_ok, "All <img> tags declare positive width/height and descriptive alt.", "${miss_dims} missing width/height, ${bad_alt} invalid alt attribute(s)."))
+    out.push(score_item("a11y-skip-link", 25, a11y_ok, "lang, viewport, and working skip-link verified.", a11y_fail))
+    out.push(score_item("favicon-safety", 25, safe_ok, "Favicon, tracker hygiene, and zero leaks verified.", safe_fail))
+    out
+}
+
+priv fn score_seo(text: str) -> Vec<CriterionScore> {
+    let (title_ok, title_note) = pulpcms.gate.check_title_dedupe(text)
+    let (has_desc, has_can_og) = pulpcms.gate.check_seo_meta_tags(text)
+    let head_leaks = pulpcms.gate.find_title_header_h1_leaks(text)
+    let meta_ok = title_ok && has_desc && head_leaks.is_empty()
+    let meta_fail = if !title_ok {
+        title_note
+    } else if !has_desc {
+        "Missing non-empty <meta name=\"description\">."
+    } else { "Remove Zone-1 leak(s) from title/header/h1: ${join_str_list(head_leaks)}." }
+    let (ld_ok, ld_note) = pulpcms.gate.check_json_ld_block(text)
+    let eb_ok = pulpcms.gate.has_eyebrow_above_h1(text) && pulpcms.gate.count_tag_open(text, "h1") == 1
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("metadata", 25, meta_ok, "Deduplicated <title>, meta description, and clean headings verified.", meta_fail))
+    out.push(score_item("canonical", 25, has_can_og, "Absolute canonical link and og:title/og:description verified.", "Declare absolute rel=\"canonical\", og:title, and og:description meta tags."))
+    out.push(score_item("structured", 25, ld_ok, ld_note.clone(), ld_note))
+    out.push(score_item("discovery", 25, eb_ok, "Non-empty .pulp-eyebrow above single <h1> verified.", "Add a non-empty <p class=\"pulp-eyebrow\"> above a single <h1>."))
+    out
+}
+
+/// Deterministically evaluates `target_text` against the specialist rubric pack `id`.
+pub fn score_pack(id: SpecialistId, target_text: str, pass_threshold: u64) -> RubricVerdict {
+    let slug = specialist_slug(id)
+    let threshold = if pass_threshold > 100 { 100 } else { pass_threshold }
+    let findings = match id {
+        .Content => score_content(target_text),
+        .Art => score_art(target_text),
+        .WebDesign => score_web_design(target_text),
+        .Marketing => score_marketing(target_text),
+        .VisualQa => score_visual_qa(target_text),
+        .Seo => score_seo(target_text),
+    }
+    let total: u64 = 0
+    for f in findings { total = total + f.score }
+    if total > 100 { total = 100 }
+    let passed = total >= threshold
+    let status = if passed { "passed" } else { "below threshold" }
+    RubricVerdict {
+        specialist: slug,
+        total_score: total,
+        max_score: 100,
+        pass_threshold: threshold,
+        passed,
+        summary: "${slug} rubric scored ${total}/100 (${status}, threshold ${threshold}).",
+        findings,
+    }
+}
+
+/// Serialises a `RubricVerdict` as deterministic JSON.
+pub fn verdict_to_json(verdict: RubricVerdict) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "specialist", verdict.specialist, false)
+    pulpcms.media.push_json_u64(mut out, "total_score", verdict.total_score, true)
+    pulpcms.media.push_json_u64(mut out, "max_score", verdict.max_score, true)
+    pulpcms.media.push_json_u64(mut out, "pass_threshold", verdict.pass_threshold, true)
+    out.push_str(", \"passed\": ${if verdict.passed { "true" } else { "false" }}")
+    pulpcms.media.push_json_field(mut out, "summary", verdict.summary, true)
+    out.push_str(", \"findings\": [")
+    let i: u64 = 0
+    while i < verdict.findings.len() {
+        let f = verdict.findings[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "criterion_id", f.criterion_id, false)
+        pulpcms.media.push_json_u64(mut out, "score", f.score, true)
+        pulpcms.media.push_json_field(mut out, "note", f.note, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}

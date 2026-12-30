@@ -90,19 +90,53 @@ test "all six bundled specialist rubric packs are valid and deterministically sc
     assert(pulpcms.specialists.parse_specialist_id("unknown") == .None)
     assert(is_valid_json(pulpcms.specialists.packs_summary_json()))
 
-    let clean_doc = "PulpCMS builds fast static websites from Markdown in under 50ms. Teams review every pull request before release."
+    let clean_doc = "PulpCMS builds fast static websites from Markdown in under 50ms. Teams review every pull request and verify colour contrast before release."
     let sloppy_doc = "In today's fast-paced world, let us delve into a transformative tapestry of seamless synergy and leverage holistic paradigms."
     let v_clean = pulpcms.specialists.score_pack(.Content, clean_doc, 70)
     let v_slop = pulpcms.specialists.score_pack(.Content, sloppy_doc, 70)
     assert(v_clean.total_score > v_slop.total_score)
+    assert(v_clean.passed)
     assert(is_valid_json(pulpcms.specialists.verdict_to_json(v_clean)))
+    let us_doc = "We optimize color palettes and analyze traffic in under 50ms. Teams verify every release."
+    assert(!pulpcms.specialists.score_pack(.Content, us_doc, 90).passed)
+    let leak_doc = "Build finished with 0 overrides and TODO: update copy in 50ms. Check the cloudflare dashboard later."
+    assert(!pulpcms.specialists.score_pack(.Content, leak_doc, 60).passed)
 
-    let rich_html = "<html lang=\"en-AU\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>Demo</title><meta name=\"description\" content=\"Static CMS\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"Demo\"><script type=\"application/ld+json\">{}</script></head><body><main><h1>Demo</h1><img src=\"a.png\" alt=\"Demo\" width=\"10\" height=\"10\"></main></body></html>"
-    assert(pulpcms.specialists.score_pack(.Seo, rich_html, 80).passed)
-    assert(pulpcms.specialists.score_pack(.VisualQa, rich_html, 80).passed)
-    assert(pulpcms.specialists.score_pack(.Art, "Editorial palette, soft daylight, aspect 16:9, negative prompt: text, alt text describing harbour, webp width 1200 height 675", 75).passed)
-    assert(pulpcms.specialists.score_pack(.Marketing, "Built for engineering teams shipping static docs under MIT licence. Read docs to get started.", 75).passed)
-    assert(pulpcms.specialists.score_pack(.WebDesign, "<main style=\"color:var(--pulp-fg)\"><h1>Demo</h1></main>", 75).passed)
+    let rich_html = "<html lang=\"en-AU\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>Demo | Site</title><meta name=\"description\" content=\"Static CMS\"><link rel=\"icon\" href=\"/favicon.svg\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"Demo\"><meta property=\"og:description\" content=\"Static CMS\"><script type=\"application/ld+json\">{\"@type\":\"WebPage\"}</script></head><body><a class=\"pulp-skip-link\" href=\"#main-content\">Skip to content</a><main id=\"main-content\"><p class=\"pulp-eyebrow\">Docs</p><h1>Demo</h1><a href=\"#details\">Jump</a><h2 id=\"details\">Details</h2><img src=\"/assets/hub_hero.jpg\" alt=\"Clean editorial studio desk\" width=\"1200\" height=\"675\"></main></body></html>"
+    assert(pulpcms.specialists.score_pack(.Seo, rich_html, 100).passed)
+    assert(pulpcms.specialists.score_pack(.VisualQa, rich_html, 100).passed)
+    assert(pulpcms.specialists.score_pack(.Art, rich_html, 100).passed)
+
+    let bad_seo = "<html lang=\"en-AU\"><head><title>Demo | Demo</title></head><body><h1>Demo</h1></body></html>"
+    assert(!pulpcms.specialists.score_pack(.Seo, bad_seo, 75).passed)
+    let bad_vqa = "<html lang=\"en-AU\"><body><main><h1>X</h1><a href=\"#gone\">Bad</a><img src=\"a.png\"></main></body></html>"
+    assert(!pulpcms.specialists.score_pack(.VisualQa, bad_vqa, 75).passed)
+    let reused_hero = "<img src=\"/hub_hero.jpg\" alt=\"First editorial image\" width=\"800\" height=\"600\"><img src=\"/sub/hub_hero.jpg\" alt=\"Second editorial image\" width=\"800\" height=\"600\">"
+    assert(!pulpcms.specialists.score_pack(.Art, reused_hero, 75).passed)
+    let prose_art = "Editorial --pulp-bg #faf7f2 palette, soft daylight, aspect 16:9, width 1200 height 675, negative prompt: text clutter\nalt text: Warm timber desk in morning light\nwebp"
+    assert(pulpcms.specialists.score_pack(.Art, prose_art, 100).total_score == 0)
+    let fake_kv_art = "palette: --pulp-\nlighting: soft\naspect: 12:34\nwidth: 0\nheight: abc\nnegative_prompt: \nalt: hero\nformat: not webp"
+    assert(pulpcms.specialists.score_pack(.Art, fake_kv_art, 100).total_score == 0)
+    let trav_art = "palette: --pulp-bg #faf7f2\nlighting: soft morning daylight\naspect: 16:9\nwidth: 1200\nheight: 675\nnegative_prompt: text clutter\nalt: Warm timber desk in morning light\nasset: ../secret.webp"
+    assert(pulpcms.specialists.score_pack(.Art, trav_art, 100).total_score == 80)
+    let valid_kv_art = "palette: --pulp-bg #faf7f2\nlighting: soft morning daylight\naspect: 16:9\nwidth: 1200\nheight: 675\nnegative_prompt: text clutter\nalt: Warm timber desk in morning light\nasset: /assets/studio-desk.webp\nformat: webp"
+    assert(pulpcms.specialists.score_pack(.Art, valid_kv_art, 100).passed)
+    let valid_fm_art = "---\nimages:\n  - slot: hero\n    slug: studio-desk\n    prompt: Warm timber editorial desk in soft daylight\n    style: \"--pulp-bg #faf7f2 soft daylight\"\n    alt: Warm timber desk in morning light\n    aspect: \"16:9\"\n    format: webp\n    width: 1200\n    height: 675\n    negative_prompt: text clutter\n---\n"
+    assert(pulpcms.specialists.score_pack(.Art, valid_fm_art, 100).passed)
+    let missing_neg_fm = "---\nimages:\n  - slot: hero\n    slug: studio-desk\n    prompt: Warm timber editorial desk in soft daylight\n    style: \"--pulp-bg #faf7f2 soft daylight\"\n    alt: Warm timber desk in morning light\n    aspect: \"16:9\"\n    format: webp\n    width: 1200\n    height: 675\n---\n"
+    assert(pulpcms.specialists.score_pack(.Art, missing_neg_fm, 100).total_score == 75)
+
+    let body_block = "Static publishing keeps web pages fast, predictable, and straightforward to audit across small engineering teams. "
+    let long_copy = std.text.Builder.new()
+    let w_i: u64 = 0
+    while w_i < 18 { long_copy.push_str(body_block); w_i = w_i + 1 }
+    let mkt_html = "<html lang=\"en-AU\"><body><main><p class=\"pulp-eyebrow\">Static CMS</p><h1>Fast Static Publishing</h1><p>${long_copy.finish()} Released under MIT licence with 40ms builds.</p><div class=\"pulp-cta-row\"><a class=\"pulp-btn pulp-btn-primary\" href=\"/docs/\">Read docs</a></div></main></body></html>"
+    assert(pulpcms.specialists.score_pack(.Marketing, mkt_html, 100).passed)
+    assert(!pulpcms.specialists.score_pack(.Marketing, "Built for engineering teams shipping static docs under MIT licence. Read docs to get started.", 75).passed)
+
+    let good_css = "@font-face { src: url(\"/fonts/inter.woff2\") format(\"woff2\"); } :root { --pulp-bg: #0f172a; --pulp-fg: #f8fafc; } body { color: var(--pulp-fg); background: var(--pulp-bg); } :not(pre) > code { overflow-wrap: anywhere; } @media (prefers-color-scheme: light) { :root { color-scheme: light; --pulp-bg: #faf7f2; --pulp-fg: #1c1917; } }"
+    assert(pulpcms.specialists.score_pack(.WebDesign, good_css, 100).passed)
+    assert(!pulpcms.specialists.score_pack(.WebDesign, "<main style=\"color:var(--pulp-fg)\"><h1>Demo</h1></main>", 75).passed)
 }
 
 test "handles MCP lifecycle handshake prompts resources and JSON-RPC errors fail-closed" {

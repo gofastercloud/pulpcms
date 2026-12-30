@@ -1,0 +1,452 @@
+namespace pulpcms.gate
+
+/// Draft and editorial reminder phrases that must never ship to published pages.
+pub fn draft_leak_lexicon() -> Vec<(str, u64)> {
+    let p = Vec.new<(str, u64)>()
+    p.push(("should be switched off", 45)); p.push(("cloudflare dashboard", 45))
+    p.push(("pending tag bump", 45)); p.push(("todo:", 45)); p.push(("placeholder", 40))
+    p
+}
+
+/// Internal Zone-1 / insider jargon phrases that must never leak into public copy.
+pub fn insider_leak_lexicon() -> Vec<(str, u64)> {
+    let p = Vec.new<(str, u64)>()
+    p.push(("0 overrides", 45)); p.push(("maps p0", 45))
+    p
+}
+
+priv fn find_leak_phrases(text: str, lex: [(str, u64)]) -> Vec<str> {
+    let low = std.text.ascii_lower_str(text)
+    let hits = Vec.new<str>()
+    for (phrase, _) in lex { if find_substr(low, phrase, 0) < low.len() { hits.push(phrase.clone()) } }
+    hits
+}
+
+/// Returns all matched draft/reminder leak phrases in `text` (case-insensitive).
+pub fn find_draft_leaks(text: str) -> Vec<str> { find_leak_phrases(text, draft_leak_lexicon()) }
+
+/// Returns all matched unconditional insider leak phrases in `text` (case-insensitive).
+pub fn find_insider_leaks(text: str) -> Vec<str> { find_leak_phrases(text, insider_leak_lexicon()) }
+
+/// Returns true when a trimmed sentence or line is a Markdown H1 (`# ...`, not `## ...`) containing `pure-blood`.
+pub fn has_pure_blood_in_markdown_h1(text: str) -> bool {
+    for raw in std.text.lines(text) {
+        let line = std.text.trim(raw)
+        if line.starts_with("# ") && !line.starts_with("## ") {
+            if find_substr_ci(line, "pure-blood", 0) < line.len() { return true }
+        }
+    }
+    false
+}
+
+priv fn find_tag_body_range(html: str, low: str, open_tok: str, pos: u64) -> Option<(u64, u64)> {
+    let cur = pos
+    while cur < low.len() {
+        let start = find_substr(low, open_tok, cur)
+        if start >= low.len() { return .None }
+        let after = start + open_tok.len()
+        let ok_end = after >= low.len() || is_ws_byte(low.byte(after)) || low.byte(after) == 62 || low.byte(after) == 47
+        if !ok_end { cur = after; continue }
+        let gt = std.text.find_byte_in(html, after, html.len(), 62)
+        return if gt < html.len() { .Some((gt + 1, gt)) } else { .None }
+    }
+    .None
+}
+
+/// Extracts visible inner text from every `<tag_name ...>...</tag_name>` block in `html`.
+pub fn extract_tag_inner_texts(html: str, tag_name: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(html)
+    let open_tok = "<${std.text.ascii_lower_str(tag_name)}"
+    let close_tok = "</${std.text.ascii_lower_str(tag_name)}>"
+    let out = Vec.new<str>()
+    let pos: u64 = 0
+    while pos < low.len() {
+        let (body_start, _) = match find_tag_body_range(html, low, open_tok, pos) { .Some(p) => p, .None => break }
+        let end = find_substr(low, close_tok, body_start)
+        if end >= html.len() { break }
+        let txt = strip_html_to_text(slice_str(html, body_start, end))
+        if !txt.is_empty() { out.push(txt) }
+        pos = end + close_tok.len()
+    }
+    out
+}
+
+/// Checks `<title>`, `<header>`, and `<h1>` elements for Zone-1 `pure-blood` leaks.
+pub fn find_title_header_h1_leaks(html: str) -> Vec<str> {
+    let hits = Vec.new<str>()
+    for tag in ["title", "header", "h1"] {
+        for txt in extract_tag_inner_texts(html, tag) {
+            if find_substr_ci(txt, "pure-blood", 0) < txt.len() { hits.push("${tag}:pure-blood") }
+        }
+    }
+    hits
+}
+
+priv fn add_reason_unique(mut reasons: Vec<str>, reason: str) {
+    for r in reasons { if r == reason { return () } }
+    reasons.push(reason.clone())
+}
+
+priv fn recompute_slop_report(mut report: SlopReport) {
+    let hotspots = Vec.new<SlopSpan>(); let total: u64 = 0; let peak: u64 = 0
+    for s in report.sentences {
+        total = total + s.score; if s.score > peak { peak = s.score }
+        if s.score >= 25 { hotspots.push(s.clone()) }
+    }
+    let avg = if report.sentences.is_empty() { 0 } else { total / report.sentences.len() }
+    report.avg_score = avg; report.peak_score = peak; report.hotspots = hotspots; report.passed = avg <= report.threshold
+}
+
+priv fn mark_overlapping_spans(visible: str, txt: str, mut report: SlopReport) -> bool {
+    let pos = find_substr_ci(visible, txt, 0)
+    if pos >= visible.len() { return false }
+    let end_pos = pos + txt.len()
+    let matched = false
+    let i: u64 = 0
+    while i < report.sentences.len() {
+        let s = report.sentences[i]
+        if s.start < end_pos && s.end > pos {
+            let next_sc = s.score + 45
+            report.sentences[i].score = if next_sc > 100 { 100 } else { next_sc }
+            add_reason_unique(mut report.sentences[i].reasons, "zone1-leak:pure-blood")
+            matched = true
+        }
+        i = i + 1
+    }
+    matched
+}
+
+fn apply_zone1_heading_leak(html: str, visible: str, mut report: SlopReport) {
+    if find_title_header_h1_leaks(html).is_empty() { return () }
+    let matched_any = false
+    for tag in ["title", "header", "h1"] {
+        for txt in extract_tag_inner_texts(html, tag) {
+            if find_substr_ci(txt, "pure-blood", 0) < txt.len() && mark_overlapping_spans(visible, txt, mut report) {
+                matched_any = true
+            }
+        }
+    }
+    if !matched_any && !report.sentences.is_empty() {
+        let next_sc = report.sentences[0].score + 45
+        report.sentences[0].score = if next_sc > 100 { 100 } else { next_sc }
+        add_reason_unique(mut report.sentences[0].reasons, "zone1-leak:pure-blood")
+    }
+    recompute_slop_report(mut report)
+}
+
+/// Returns true when HTML contains common structural element tags.
+pub fn is_html_doc(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for tok in ["<!doctype", "<html", "<head", "<body", "<main", "<h1", "<header", "<img", "<div", "<p ", "<p>", "<style", "<title", "<link", "<meta"] {
+        if find_substr(low, tok, 0) < low.len() { return true }
+    }
+    false
+}
+
+priv fn skip_code_or_tag(text: str, low: str, i: u64) -> u64 {
+    let rem = slice_str(low, i, if i + 7 < low.len() { i + 7 } else { low.len() })
+    if rem.starts_with("<code") {
+        let end = find_substr(low, "</code>", i + 5)
+        return if end < low.len() { end + 7 } else { low.len() }
+    }
+    if rem.starts_with("<pre") {
+        let end = find_substr(low, "</pre>", i + 4)
+        return if end < low.len() { end + 6 } else { low.len() }
+    }
+    skip_html_tag(text, low, i)
+}
+
+/// Strips `<script>`, `<style>`, `<pre>`, `<code>` blocks and HTML tags, returning readable prose.
+pub fn strip_code_and_html(text: str) -> str {
+    let low = std.text.ascii_lower_str(text); let out = std.text.Builder.new(); let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 60 { i = skip_code_or_tag(text, low, i); out.push_byte(32); continue }
+        out.push_byte(text.byte(i)); i = i + 1
+    }
+    std.text.trim(decode_basic_entities(out.finish()))
+}
+
+priv fn find_matching_brace(s: str, open_pos: u64) -> u64 {
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < s.len() && depth > 0 {
+        let b = s.byte(i)
+        if b == 123 { depth = depth + 1 }
+        else if b == 125 { depth = depth - 1 }
+        i = i + 1
+    }
+    if depth == 0 { i - 1 } else { s.len() }
+}
+
+/// Returns true when `css` defines a `@media (prefers-color-scheme: light)` block with theme overrides.
+pub fn has_light_theme_css(css: str) -> bool {
+    let clean = strip_css_comments(css)
+    let low = std.text.ascii_lower_str(clean)
+    let pos: u64 = 0
+    while pos < low.len() {
+        let m = find_substr(low, "@media", pos)
+        if m >= low.len() { break }
+        let open = std.text.find_byte_in(clean, m + 6, clean.len(), 123)
+        if open >= clean.len() { break }
+        let close = find_matching_brace(clean, open)
+        let cond_ns = std.text.replace(std.text.ascii_lower_str(slice_str(clean, m + 6, open)), " ", "")
+        if cond_ns.contains("prefers-color-scheme:light") {
+            let body = std.text.ascii_lower_str(slice_str(clean, open + 1, close))
+            if body.contains("--") || std.text.replace(body, " ", "").contains("color-scheme:light") { return true }
+        }
+        pos = if close < clean.len() { close + 1 } else { clean.len() }
+    }
+    false
+}
+
+/// Returns true when `@font-face` blocks and/or font preloads declare `.woff2` with zero non-woff2 failures.
+pub fn has_valid_woff2_font_face(css: str, html: str) -> bool {
+    let findings = Vec.new<GateFinding>()
+    audit_css_font_faces("input.css", css, Set.new<str>(), mut findings)
+    for f in findings { if f.rule == "font-face-no-woff2" { return false } }
+    let clean = strip_css_comments(css)
+    if find_substr_ci(clean, "@font-face", 0) < clean.len() && find_substr_ci(clean, ".woff2", 0) < clean.len() {
+        return true
+    }
+    for ln in for_each_tag_open(html, "link") {
+        let is_pre = match get_tag_attr(ln, "rel") { .Some(r) => std.text.ascii_lower_str(r).contains("preload"), .None => false }
+        let is_font = match get_tag_attr(ln, "as") { .Some(a) => std.text.ascii_lower_str(std.text.trim(a)) == "font", .None => false }
+        if is_pre && is_font && match get_tag_attr(ln, "href") { .Some(h) => std.text.ascii_lower_str(std.text.trim(h)).contains(".woff2"), .None => false } { return true }
+    }
+    false
+}
+
+pub fn count_tag_open(html: str, tag_name: str) -> u64 { for_each_tag_open(html, tag_name).len() }
+
+/// Returns `(has_lang, has_viewport, lang_value)` from `<html>` and `<meta name="viewport">`.
+pub fn has_html_lang_and_viewport(html: str) -> (bool, bool, str) {
+    let html_tags = for_each_tag_open(html, "html")
+    let lang = if html_tags.len() > 0 {
+        match get_tag_attr(html_tags[0], "lang") { .Some(v) => std.text.trim(v), .None => "" }
+    } else { "" }
+    let has_vp = false
+    for m in for_each_tag_open(html, "meta") {
+        let is_vp = match get_tag_attr(m, "name") { .Some(n) => std.text.ascii_lower_str(std.text.trim(n)) == "viewport", .None => false }
+        if is_vp && match get_tag_attr(m, "content") { .Some(c) => !std.text.trim(c).is_empty(), .None => false } { has_vp = true }
+    }
+    (!lang.is_empty(), has_vp, lang)
+}
+
+/// Returns true when a skip-link anchor references an existing `id` target (such as `#main-content`).
+pub fn has_skip_link(html: str) -> bool {
+    let ids = collect_page_ids(html)
+    for a in for_each_tag_open(html, "a") {
+        let href = match get_tag_attr(a, "href") { .Some(h) => std.text.trim(h), .None => continue }
+        if !href.starts_with("#") || href.len() <= 1 { continue }
+        let cls = match get_tag_attr(a, "class") { .Some(c) => std.text.ascii_lower_str(c), .None => "" }
+        let target = std.text.trim(slice_str(href, 1, href.len()))
+        if (cls.contains("pulp-skip-link") || cls.contains("skip-link") || target == "main-content") && ids.contains(target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when a non-empty `<p class="...pulp-eyebrow...">` appears before `<h1>`.
+pub fn has_eyebrow_above_h1(html: str) -> bool {
+    let h1_pos = find_substr_ci(html, "<h1", 0)
+    if h1_pos >= html.len() { return false }
+    let low = std.text.ascii_lower_str(slice_str(html, 0, h1_pos))
+    let pos: u64 = 0
+    while pos < low.len() {
+        let s = find_substr(low, "<p", pos)
+        if s >= low.len() { break }
+        let nx = if s + 2 < low.len() { low.byte(s + 2) } else { 0 }
+        if !is_ws_byte(nx) && nx != 62 { pos = s + 2; continue }
+        let gt = std.text.find_byte_in(html, s + 2, h1_pos, 62)
+        if gt >= h1_pos { break }
+        let cls = match get_tag_attr(slice_str(html, s + 2, gt), "class") { .Some(c) => std.text.ascii_lower_str(c), .None => "" }
+        if cls.contains("pulp-eyebrow") {
+            let end = find_substr(low, "</p>", gt + 1)
+            if end < low.len() && !strip_html_to_text(slice_str(html, gt + 1, end)).is_empty() { return true }
+        }
+        pos = gt + 1
+    }
+    false
+}
+
+/// Returns true when HTML declares a non-empty safe `<link rel="icon">` or `apple-touch-icon`.
+pub fn has_favicon_link(html: str) -> bool {
+    let out = Vec.new<GateFinding>()
+    audit_page_favicon_link("input.html", html, Set.new<str>(), mut out)
+    for f in out { if f.rule == "favicon-missing" || f.rule == "unsafe-uri-scheme" || f.rule == "unsafe-ref-path" { return false } }
+    true
+}
+
+/// Returns the number of broken same-page `#fragment` links in `html`.
+pub fn check_page_fragments(html: str) -> u64 {
+    let out = Vec.new<GateFinding>()
+    audit_page_fragments("input.html", html, collect_page_ids(html), mut out)
+    count_errors(out)
+}
+
+priv fn has_allowed_img_ext(src: str) -> bool {
+    let cut = std.text.find_byte_in(src, 0, std.text.find_byte_in(src, 0, src.len(), 63), 35)
+    let clean = std.text.ascii_lower_str(slice_str(src, 0, cut))
+    clean.ends_with(".webp") || clean.ends_with(".avif") || clean.ends_with(".png")
+        || clean.ends_with(".jpg") || clean.ends_with(".jpeg") || clean.ends_with(".svg")
+}
+
+/// Inspects all `<img>` tags in `html`, returning `(img_count, missing_dims, bad_alt, bad_format)`.
+pub fn check_page_images(html: str) -> (u64, u64, u64, u64) {
+    let imgs = for_each_tag_open(html, "img")
+    let miss_dims: u64 = 0; let bad_alt: u64 = 0; let bad_fmt: u64 = 0
+    for img in imgs {
+        let dim_out = Vec.new<GateFinding>()
+        audit_img_dimensions("input.html", img, mut dim_out)
+        if !dim_out.is_empty() { miss_dims = miss_dims + 1 }
+        let alt_ok = match get_tag_attr(img, "alt") {
+            .Some(a) => {
+                let t = std.text.trim(a)
+                let al = std.text.ascii_lower_str(t)
+                !t.is_empty() && al != "image" && al != "hero" && al != "placeholder"
+            }
+            .None => false,
+        }
+        if !alt_ok { bad_alt = bad_alt + 1 }
+        let fmt_ok = match get_tag_attr(img, "src") {
+            .Some(src) => !src.contains("..") && !src.contains("\\") && has_allowed_img_ext(src),
+            .None => false,
+        }
+        if !fmt_ok { bad_fmt = bad_fmt + 1 }
+    }
+    (imgs.len(), miss_dims, bad_alt, bad_fmt)
+}
+
+/// Checks whether `html` has a non-empty, deduplicated `<title>` element.
+pub fn check_title_dedupe(html: str) -> (bool, str) {
+    let start = find_substr_ci(html, "<title", 0)
+    if start >= html.len() { return (false, "missing <title> element") }
+    let gt = std.text.find_byte_in(html, start + 6, html.len(), 62)
+    let end = find_substr_ci(html, "</title>", if gt < html.len() { gt + 1 } else { html.len() })
+    if gt >= html.len() || end >= html.len() || std.text.trim(slice_str(html, gt + 1, end)).is_empty() {
+        return (false, "empty <title> element")
+    }
+    let out = Vec.new<GateFinding>()
+    audit_title_dedupe("input.html", html, mut out)
+    if count_errors(out) > 0 { return (false, out[0].message.clone()) }
+    (true, "non-empty deduplicated <title> verified")
+}
+
+/// Checks whether `html` has at least one valid, safely escaped `application/ld+json` block.
+pub fn check_json_ld_block(html: str) -> (bool, str) {
+    if find_substr_ci(html, "application/ld+json", 0) >= html.len() {
+        return (false, "missing application/ld+json structured data block")
+    }
+    let out = Vec.new<GateFinding>()
+    audit_json_ld_blocks("input.html", html, mut out)
+    if count_errors(out) > 0 { return (false, out[0].message.clone()) }
+    (true, "valid escaped application/ld+json block verified")
+}
+
+/// Returns `(has_meta_description, has_canonical_and_og)` from structural tag inspection.
+pub fn check_seo_meta_tags(html: str) -> (bool, bool) {
+    let metas = for_each_tag_open(html, "meta")
+    let has_desc = false; let has_og_t = false; let has_og_d = false; let has_can = false
+    for m in metas {
+        let content_ok = match get_tag_attr(m, "content") { .Some(c) => !std.text.trim(c).is_empty(), .None => false }
+        if !content_ok { continue }
+        match get_tag_attr(m, "name") { .Some(n) => if std.text.ascii_lower_str(std.text.trim(n)) == "description" { has_desc = true }, .None => () }
+        match get_tag_attr(m, "property") {
+            .Some(p) => {
+                let pl = std.text.ascii_lower_str(std.text.trim(p))
+                if pl == "og:title" { has_og_t = true } else if pl == "og:description" { has_og_d = true }
+            }
+            .None => (),
+        }
+    }
+    for ln in for_each_tag_open(html, "link") {
+        let is_can = match get_tag_attr(ln, "rel") { .Some(r) => std.text.ascii_lower_str(std.text.trim(r)) == "canonical", .None => false }
+        if is_can && match get_tag_attr(ln, "href") { .Some(h) => pulpcms.content.is_http_url(h), .None => false } { has_can = true }
+    }
+    (has_desc, has_can && has_og_t && has_og_d)
+}
+
+/// Returns true when `html` has a styled `.pulp-btn` anchor with a safe href and zero unstyled CTA paragraphs.
+pub fn has_styled_pulp_btn_cta(html: str) -> bool {
+    let out = Vec.new<GateFinding>()
+    audit_unstyled_cta_paragraphs("input.html", html, mut out)
+    if count_errors(out) > 0 { return false }
+    for a in for_each_tag_open(html, "a") {
+        let cls = match get_tag_attr(a, "class") { .Some(c) => std.text.ascii_lower_str(c), .None => continue }
+        if !cls.contains("pulp-btn") { continue }
+        match get_tag_attr(a, "href") {
+            .Some(h) => {
+                let ht = std.text.ascii_lower_str(std.text.trim(h))
+                if !ht.is_empty() && !ht.starts_with("javascript:") && !ht.starts_with("vbscript:") { return true }
+            }
+            .None => (),
+        }
+    }
+    false
+}
+
+/// Counts `hub_hero.jpg` references: `<img src=...>` tags in HTML, or non-negative-prompt occurrences in text.
+pub fn count_hub_hero_uses(text: str) -> u64 {
+    if is_html_doc(text) {
+        let n: u64 = 0
+        for img in for_each_tag_open(text, "img") {
+            match get_tag_attr(img, "src") {
+                .Some(src) => if find_substr_ci(src, "hub_hero.jpg", 0) < src.len() { n = n + 1 },
+                .None => (),
+            }
+        }
+        return n
+    }
+    let count: u64 = 0
+    for line in std.text.lines(text) {
+        let low = std.text.ascii_lower_str(line)
+        if low.contains("negative") { continue }
+        let pos: u64 = 0
+        while pos < low.len() {
+            let hit = find_substr(low, "hub_hero.jpg", pos)
+            if hit >= low.len() { break }
+            count = count + 1; pos = hit + 12
+        }
+    }
+    count
+}
+
+priv fn us_spelling_words() -> Set<str> {
+    let s = Set.new<str>()
+    for w in ["color", "colors", "colored", "coloring", "favor", "favors", "favorite", "favorites", "honor", "honors", "honored", "behavior", "behaviors", "neighbor", "neighborhood", "center", "centers", "centered", "defense", "offense", "analyze", "analyzed", "analyzing", "organize", "organized", "organizing", "organization", "organizations", "optimize", "optimized", "optimizing", "optimization", "customize", "customized", "customizing", "summarize", "summarized", "recognize", "recognized", "prioritize", "prioritized", "normalize", "normalized", "serialize", "serialized", "gray", "catalog", "artifact", "artifacts", "labeled", "labeling", "canceled", "traveled", "traveling", "modeling", "modeled", "utilize", "utilized"] {
+        let _ = s.insert(w.clone())
+    }
+    s
+}
+
+/// Returns unambiguous US-only spelling tokens found in readable prose (code blocks and tags stripped).
+pub fn find_us_spellings(text: str) -> Vec<str> {
+    let plain = if is_html_doc(text) { strip_code_and_html(text) } else { text }
+    let bad = us_spelling_words()
+    let seen = Set.new<str>()
+    let hits = Vec.new<str>()
+    for w in tokenise_words(plain) {
+        if bad.contains(w) && seen.insert(w.clone()) { hits.push(w.clone()) }
+    }
+    hits
+}
+
+/// Returns true when prose or markup contains concrete verifiable evidence (URL, link, or metric).
+pub fn has_concrete_evidence(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    if low.contains("https://") || low.contains("http://") { return true }
+    let words = tokenise_words(if is_html_doc(text) { strip_code_and_html(text) } else { text })
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]; let has_digit = false
+        for j in 0..w.len() { if is_ascii_digit(w.byte(j)) { has_digit = true; break } }
+        if has_digit && (w.ends_with("ms") || w.ends_with("kb") || w.ends_with("mb") || w.ends_with("gb") || w.ends_with("px") || w.ends_with("s") || low.contains("${w}%")) { return true }
+        if has_digit && i + 1 < words.len() {
+            let nx = words[i + 1]
+            if nx == "ms" || nx == "kb" || nx == "mb" || nx == "gb" || nx == "seconds" || nx == "bytes" || nx == "words" || nx == "pages" || nx == "percent" { return true }
+        }
+        i = i + 1
+    }
+    low.contains("mit licence") || low.contains("wcag") || low.contains("rfc 9116")
+}

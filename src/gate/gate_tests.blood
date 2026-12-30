@@ -402,3 +402,87 @@ test "permanent fail-closed gates catch inherited contrast, fonts, overflow-wrap
         assert(has_rule(rep.findings, "robots-ai-llms-conflict"))
     }
 }
+
+test "sloptotal flags draft reminder leaks, insider leaks, and pure-blood only in title/header/h1" {
+    let draft_phrases = [
+        "This flag should be switched off before launch.",
+        "Update the rule in the cloudflare dashboard later.",
+        "Release notes note a pending tag bump for v2.",
+        "TODO: rewrite this opening sentence before release.",
+        "Insert real metrics here instead of placeholder text.",
+    ]
+    for sample in draft_phrases {
+        let rep = analyse_slop(sample, 20)
+        assert(!rep.passed)
+        assert(rep.peak_score >= 40)
+        assert(rep.hotspots.len() == 1)
+        let exact = try { std.text.from_utf8_slice(sample[rep.hotspots[0].start..rep.hotspots[0].end])? } catch { _ => "" }
+        assert(exact == rep.hotspots[0].sentence)
+        let has_reason = false
+        for r in rep.hotspots[0].reasons { if r.starts_with("draft-leak:") { has_reason = true } }
+        assert(has_reason)
+    }
+
+    let insider_phrases = [
+        "Build finished with 0 overrides on the production host.",
+        "Wait until maps p0 lands before announcing the feature.",
+    ]
+    for sample in insider_phrases {
+        let rep = analyse_slop(sample, 20)
+        assert(!rep.passed)
+        assert(rep.peak_score >= 45)
+        let has_reason = false
+        for r in rep.hotspots[0].reasons { if r.starts_with("insider-leak:") { has_reason = true } }
+        assert(has_reason)
+    }
+
+    // Markdown H1 flags pure-blood; ordinary body prose does not.
+    let md_leak = analyse_slop("# Pure-Blood Static Engine\n\nPlain body copy stays clean.", 20)
+    assert(!md_leak.passed)
+    assert(md_leak.peak_score >= 45)
+    assert(md_leak.hotspots[0].reasons[0] == "zone1-leak:pure-blood")
+
+    let html_title_leak = analyse_html_slop("<html><head><title>Pure-Blood CMS</title></head><body><p>Plain body sentence.</p></body></html>", 20)
+    assert(!html_title_leak.passed)
+    assert(html_title_leak.peak_score >= 45)
+    assert(find_title_header_h1_leaks("<html><head><title>Pure-Blood CMS</title></head></html>").len() == 1)
+
+    let html_header_leak = analyse_html_slop("<html><body><header><span>Pure-Blood</span></header><p>Calm copy.</p></body></html>", 20)
+    assert(!html_header_leak.passed)
+    assert(html_header_leak.peak_score >= 45)
+
+    let html_h1_leak = analyse_html_slop("<html><body><h1>A Pure-Blood Publisher</h1><p>Calm copy.</p></body></html>", 20)
+    assert(!html_h1_leak.passed)
+    assert(html_h1_leak.peak_score >= 45)
+
+    let html_body_ok = analyse_html_slop("<html><head><title>PulpCMS</title></head><body><header>PulpCMS</header><h1>Static Publishing</h1><p>This note mentions pure-blood tooling in body prose only.</p></body></html>", 20)
+    assert(html_body_ok.passed)
+    assert(html_body_ok.peak_score == 0)
+    assert(find_title_header_h1_leaks("<html><head><title>PulpCMS</title></head><body><p>pure-blood body note</p></body></html>").is_empty())
+}
+
+test "structural helpers verify light theme, woff2, skip-link, eyebrow, cta, hub_hero, and en-au spelling" {
+    let good_css = "@font-face { src: url(\"/fonts/inter.woff2\") format(\"woff2\"); } :root { --pulp-bg: #111; --pulp-fg: #fff; } :not(pre) > code { overflow-wrap: anywhere; } @media (prefers-color-scheme: light) { :root { color-scheme: light; --pulp-bg: #faf7f2; } }"
+    assert(has_light_theme_css(good_css))
+    assert(has_valid_woff2_font_face(good_css, ""))
+    assert(!has_light_theme_css(":root { --pulp-bg: #111; }"))
+    assert(!has_valid_woff2_font_face("@font-face { src: url(\"/fonts/old.ttf\"); }", ""))
+
+    let page = "<!doctype html><html lang=\"en-AU\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>Guide | Docs</title><link rel=\"icon\" href=\"/favicon.svg\"></head><body><a class=\"pulp-skip-link\" href=\"#main-content\">Skip</a><main id=\"main-content\"><p class=\"pulp-eyebrow\">Guides</p><h1>Publishing</h1><a class=\"pulp-btn pulp-btn-primary\" href=\"/docs/\">Start</a><img src=\"/hub_hero.jpg\" alt=\"Editorial desk in soft morning light\" width=\"1200\" height=\"675\"></main></body></html>"
+    assert(has_skip_link(page))
+    assert(has_eyebrow_above_h1(page))
+    assert(has_favicon_link(page))
+    assert(has_styled_pulp_btn_cta(page))
+    assert(check_page_fragments(page) == 0)
+    assert(count_hub_hero_uses(page) == 1)
+    let (t_ok, _) = check_title_dedupe(page)
+    assert(t_ok)
+    assert(find_us_spellings(page).is_empty())
+
+    let reused = "<img src=\"/a/hub_hero.jpg\" width=\"10\" height=\"10\" alt=\"Hero one\"><img src=\"/b/hub_hero.jpg\" width=\"10\" height=\"10\" alt=\"Hero two\">"
+    assert(count_hub_hero_uses(reused) == 2)
+    assert(!has_skip_link("<a class=\"pulp-skip-link\" href=\"#missing\">Skip</a><main id=\"main-content\"></main>"))
+    assert(!has_eyebrow_above_h1("<h1>First</h1><p class=\"pulp-eyebrow\">Too late</p>"))
+    let us_hits = find_us_spellings("<p style=\"color: red\">We optimize color and analyze data.</p><code>optimize_color</code>")
+    assert(us_hits.len() == 3)
+}

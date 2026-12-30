@@ -129,7 +129,7 @@ priv fn filler_phrase_lexicon() -> Vec<(str, u64)> {
     p
 }
 
-priv fn tokenise_words(text: str) -> Vec<str> {
+fn tokenise_words(text: str) -> Vec<str> {
     let low = std.text.ascii_lower_str(text)
     let words = Vec.new<str>()
     let i: u64 = 0
@@ -198,6 +198,26 @@ priv fn split_sentences_with_offsets(text: str) -> Vec<(u64, u64, str)> {
     out
 }
 
+priv fn score_leak_signals(sentence: str, low: str, mut reasons: Vec<str>) -> u64 {
+    let score: u64 = 0
+    for pair in draft_leak_lexicon() {
+        let (phrase, weight) = pair
+        if find_substr(low, phrase, 0) < low.len() {
+            score = score + weight; reasons.push("draft-leak:${phrase}")
+        }
+    }
+    for pair in insider_leak_lexicon() {
+        let (phrase, weight) = pair
+        if find_substr(low, phrase, 0) < low.len() {
+            score = score + weight; reasons.push("insider-leak:${phrase}")
+        }
+    }
+    if has_pure_blood_in_markdown_h1(sentence) {
+        score = score + 45; reasons.push("zone1-leak:pure-blood")
+    }
+    score
+}
+
 priv fn score_sentence(
     sentence: str,
     buzz: [(str, u64)],
@@ -210,8 +230,8 @@ priv fn score_sentence(
     let words = tokenise_words(sentence)
     let word_set = Set.new<str>()
     for w in words { let _ = word_set.insert(w.clone()) }
-    let score: u64 = 0
     let reasons = Vec.new<str>()
+    let score: u64 = score_leak_signals(sentence, low, mut reasons)
     for pair in buzz {
         let (term, weight) = pair
         let hit = if term.contains("-") { find_substr(low, term, 0) < low.len() } else { word_set.contains(term) }
@@ -283,7 +303,7 @@ priv fn decode_entity_token(ent: str) -> Option<u8> {
     }
 }
 
-priv fn decode_basic_entities(text: str) -> str {
+fn decode_basic_entities(text: str) -> str {
     let out = std.text.Builder.new()
     let i: u64 = 0
     while i < text.len() {
@@ -301,7 +321,7 @@ priv fn decode_basic_entities(text: str) -> str {
     out.finish()
 }
 
-priv fn skip_html_tag(html: str, low: str, i: u64) -> u64 {
+fn skip_html_tag(html: str, low: str, i: u64) -> u64 {
     let rem = slice_str(low, i, if i + 7 < low.len() { i + 7 } else { low.len() })
     if rem.starts_with("<script") {
         let end = find_substr(low, "</script>", i + 7)
@@ -335,9 +355,12 @@ pub fn strip_html_to_text(html: str) -> str {
     std.text.trim(decode_basic_entities(out.finish()))
 }
 
-/// Runs SlopTotal analysis on the visible body text of an HTML page.
+/// Runs SlopTotal analysis on the visible body text of an HTML page, including Zone-1 heading leaks.
 pub fn analyse_html_slop(html: str, slop_max: u64) -> SlopReport {
-    analyse_slop(strip_html_to_text(html), slop_max)
+    let visible = strip_html_to_text(html)
+    let report = analyse_slop(visible, slop_max)
+    apply_zone1_heading_leak(html, visible, mut report)
+    report
 }
 
 /// Renders HTML-escaped prose with Slop Hotspot spans wrapped in `<mark class="pulp-slop-hotspot">`.
