@@ -1,0 +1,259 @@
+namespace pulpcms.media
+
+priv fn sample_mp4_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [0u8, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_webm_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [26u8, 69, 223, 163, 147, 66, 130, 132, 119, 101, 98, 109]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_avif_not_mp4_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [0u8, 0, 0, 16, 102, 116, 121, 112, 97, 118, 105, 102]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_poster_png_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_vtt_bytes() -> [u8] {
+    "WEBVTT\n\n00:00.000 --> 00:03.000\nWelcome to PulpCMS.\n"
+}
+
+priv fn sample_film_design() -> pulpcms.design.DesignSpec {
+    pulpcms.design.DesignSpec {
+        name: "studio",
+        summary: "Calm product cinematography",
+        tone: "measured and tactile",
+        palette: "charcoal and warm stone",
+        body: "## Art Direction\nSoft directional rim lighting on matte aluminium.\n",
+    }
+}
+
+test "parses TOML and YAML frontmatter video specs and fails closed on invalid input" {
+    let toml_md = r#"+++
+title = "Product Tour"
+
+[[videos]]
+slug = "desk-tour"
+prompt = "Slow orbital camera around matte desk chassis"
+url = "https://cdn.bordersquirrel.example/films/desk-tour.mp4"
+duration = 18
+poster = "assets/desk-tour.png"
+captions = "assets/desk-tour.vtt"
+alt = "3D orbital film of the desk chassis"
+aspect = "16:9"
+width = 1920
+height = 1080
+autoplay = true
+loop = true
++++
+Copy.
+"#
+    let toml_specs = parse_video_specs(toml_md, "content/tour.md")?
+    assert(toml_specs.len() == 1)
+    assert(toml_specs[0].slug == "desk-tour")
+    assert(toml_specs[0].duration == 18)
+    assert(toml_specs[0].poster == "assets/desk-tour.png")
+    assert(toml_specs[0].captions == "assets/desk-tour.vtt")
+    assert(toml_specs[0].autoplay && toml_specs[0].loop_video)
+
+    let yaml_md = r#"---
+title: Launch
+videos:
+  - slug: launch-reel
+    prompt: Exploded cutaway assembly view
+    duration: 12
+    poster: assets/launch-reel.png
+    captions: assets/launch-reel.vtt
+---
+Body.
+"#
+    let yaml_specs = parse_video_specs(yaml_md, "content/launch.md")?
+    assert(yaml_specs.len() == 1)
+    assert(yaml_specs[0].slug == "launch-reel")
+    assert(yaml_specs[0].duration == 12)
+    assert(yaml_specs[0].url.is_empty())
+
+    let bad_url_md = "+++\n[[videos]]\nslug = \"bad\"\nprompt = \"Film\"\nurl = \"javascript:alert(1)\"\n+++\n"
+    let e_url = try { let _ = parse_video_specs(bad_url_md, "content/bad.md")?; MediaError.ProviderDisabled } catch { e => e }
+    assert(e_url is MediaError.InvalidSpec { field: "url", .. })
+
+    let bad_dur_md = "+++\n[[videos]]\nslug = \"bad\"\nprompt = \"Film\"\nduration = 999\n+++\n"
+    let e_dur = try { let _ = parse_video_specs(bad_dur_md, "content/bad.md")?; MediaError.ProviderDisabled } catch { e => e }
+    assert(e_dur is MediaError.InvalidSpec { field: "duration", value: "999", .. })
+
+    let dup_md = "+++\n[[videos]]\nslug = \"dup\"\nprompt = \"One\"\n[[videos]]\nslug = \"dup\"\nprompt = \"Two\"\n+++\n"
+    let e_dup = try { let _ = parse_video_specs(dup_md, "content/dup.md")?; MediaError.ProviderDisabled } catch { e => e }
+    assert(e_dup == MediaError.DuplicateSpec { slot: "dup", path: "content/dup.md" })
+
+    let trav_md = "+++\n[[videos]]\nslug = \"trav\"\nprompt = \"Film\"\nposter = \"../secret.png\"\n+++\n"
+    let e_trav = try { let _ = parse_video_specs(trav_md, "content/trav.md")?; MediaError.ProviderDisabled } catch { e => e }
+    assert(e_trav is MediaError.InvalidSpec { field: "poster", .. })
+}
+
+test "emits deterministic Cutaway briefs and invokes cutaway build via Process.Test seam" {
+    let spec = VideoSpec {
+        slug: "chassis-spin",
+        prompt: "Orbital cutaway with \"glass\" panel",
+        url: "https://cdn.bordersquirrel.example/src.mp4",
+        duration: 15,
+        poster: "",
+        captions: "",
+        alt: "Orbital cutaway animation",
+        aspect: "16:9",
+        width: 1280,
+        height: 720,
+    }
+    let design = sample_film_design()
+    let b1 = build_cutaway_brief("content/product.md", spec.clone(), design.clone(), "assets")?
+    let b2 = build_cutaway_brief("content/product.md", spec.clone(), design, "assets")?
+    assert(b1.brief_hash == b2.brief_hash)
+    assert(b1.brief_json == b2.brief_json)
+    assert(b1.full_prompt.contains("Colour palette: charcoal and warm stone"))
+    assert(b1.full_prompt.contains("Soft directional rim lighting"))
+    assert(b1.brief_json.contains("\\\"glass\\\""))
+    assert(b1.poster_target == "assets/chassis-spin.<sha12>.png")
+    assert(b1.captions_target == "assets/chassis-spin.<sha12>.vtt")
+
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let disabled_cfg = CutawayBuildConfig { enabled: false }
+        let skipped = run_cutaway_build(disabled_cfg, b1.clone(), spec.clone(), "briefs")?
+        assert(!skipped.invoked)
+        assert(skipped.command_args.is_empty())
+
+        let cfg = CutawayBuildConfig {
+            cutaway_bin: "cutaway",
+            assets_dir: "assets",
+            output_dir: "out/cutaway",
+            manifest_path: "assets/manifest.toml",
+            enabled: true,
+        }
+        let test_res = run_cutaway_build(cfg.clone(), b1.clone(), spec.clone(), "briefs")?
+        assert(test_res.invoked)
+        assert(test_res.command_args[0] == "build")
+        assert(test_res.command_args[1] == "--brief")
+        assert(std.sys.Fs.read_text(test_res.brief_path)?.contains("\"slug\": \"chassis-spin\""))
+
+        let bad_bin_cfg = CutawayBuildConfig { cutaway_bin: "cutaway;rm -rf /" }
+        let e_bin = try {
+            let _ = run_cutaway_build(bad_bin_cfg, b1.clone(), spec.clone(), "briefs")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_bin is MediaError.InvalidSpec { field: "cutaway_bin", .. })
+
+        let e_nz = try {
+            let _ = run_cutaway_build_with(cfg, b1, spec, "briefs", |cmd| {
+                assert(cmd.program == "cutaway")
+                .Ok(std.sys.Output { status: .Code { code: 2 }, stdout: "", stderr: "render failed" })
+            })?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_nz is MediaError.ProviderError { provider: "cutaway", .. })
+    }
+}
+
+test "sniffs MP4 WebM VTT poster bytes and round-trips assets/manifest.toml safely" {
+    let mp4 = sample_mp4_bytes()
+    let webm = sample_webm_bytes()
+    let vtt = sample_vtt_bytes()
+    let poster = sample_poster_png_bytes()
+
+    assert(sniff_video_asset_bytes(.Mp4, mp4) == .Some("mp4"))
+    assert(sniff_video_asset_bytes(.Mp4, sample_avif_not_mp4_bytes()) == .None)
+    assert(sniff_video_asset_bytes(.Webm, webm) == .Some("webm"))
+    assert(sniff_video_asset_bytes(.Webm, mp4) == .None)
+    assert(sniff_video_asset_bytes(.Vtt, vtt) == .Some("vtt"))
+    assert(sniff_video_asset_bytes(.Vtt, "NOTVTT\n") == .None)
+    assert(sniff_video_asset_bytes(.Poster, poster) == .Some("png"))
+
+    provide { std.sys.MemFs } {
+        let manifest = CutawayManifest {}
+        let e_mp4 = register_cutaway_asset(mut manifest, "assets", "hero-film", .Mp4, mp4, 1280, 720, 15, "Hero \"film\"\nline", "cutaway", "hash1")?
+        let e_webm = register_cutaway_asset(mut manifest, "assets", "hero-film", .Webm, webm, 1280, 720, 15, "Hero film", "cutaway", "hash1")?
+        let e_vtt = register_cutaway_asset(mut manifest, "assets", "hero-film", .Vtt, vtt, 0, 0, 15, "Captions", "cutaway", "hash1")?
+        let e_poster = register_cutaway_asset(mut manifest, "assets", "hero-film", .Poster, poster, 1280, 720, 0, "Poster frame", "cutaway", "hash1")?
+
+        assert(e_mp4.mime == "video/mp4" && e_mp4.path.ends_with(".mp4"))
+        assert(e_webm.mime == "video/webm" && e_webm.path.ends_with(".webm"))
+        assert(e_vtt.mime == "text/vtt" && e_vtt.path.ends_with(".vtt"))
+        assert(e_poster.mime == "image/png" && e_poster.path.ends_with(".png"))
+        assert(manifest.entries.len() == 4)
+
+        save_cutaway_manifest_toml(manifest, "assets/manifest.toml")?
+        let reloaded = load_cutaway_manifest_toml("assets/manifest.toml")?
+        assert(reloaded.entries.len() == 4)
+        assert(find_cutaway_asset(reloaded, "hero-film", .Mp4) == .Some(e_mp4.clone()))
+        assert(find_cutaway_asset(reloaded, "hero-film", .Webm) == .Some(e_webm.clone()))
+        assert(find_cutaway_asset(reloaded, "hero-film", .Vtt) == .Some(e_vtt.clone()))
+        assert(find_cutaway_asset(reloaded, "hero-film", .Poster) == .Some(e_poster.clone()))
+
+        let e_bad_ver = try { let _ = decode_cutaway_manifest_toml("version = 99\n")?; MediaError.ProviderDisabled } catch { e => e }
+        assert(e_bad_ver is MediaError.ManifestParse { .. })
+
+        let e_empty = try {
+            let _ = register_cutaway_asset(mut manifest, "assets", "empty-vid", .Mp4, [], 0, 0, 1, "Empty", "cutaway", "")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_empty == MediaError.EmptyAsset { slug: "empty-vid" })
+
+        let e_mismatch = try {
+            let _ = register_cutaway_asset(mut manifest, "assets", "bad-mp4", .Mp4, poster, 10, 10, 1, "Bad", "cutaway", "")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_mismatch is MediaError.InvalidAssetFormat { slug: "bad-mp4", .. })
+
+        let spec = VideoSpec { slug: "hero-film", prompt: "Hero film", duration: 15, autoplay: true, loop_video: true }
+        let props = media_stage_props_from_cutaway(spec, reloaded, "assets/fallback.png")
+        let html = pulpcms.design.render_media_stage(props)
+        assert(html.contains("<video class=\"pulp-video\""))
+        assert(html.contains("poster=\"${e_poster.path}\""))
+        assert(html.contains("<source src=\"${e_webm.path}\" type=\"video/webm\" />"))
+        assert(html.contains("<source src=\"${e_mp4.path}\" type=\"video/mp4\" />"))
+        assert(html.contains("<track kind=\"captions\" src=\"${e_vtt.path}\" srclang=\"en-AU\" label=\"English\" default />"))
+        assert(html.contains("data-autoplay=\"reduced-motion-safe\""))
+        assert(html.contains("pulp-video-poster-fallback"))
+        assert(!html.contains(" autoplay "))
+
+        let shell = pulpcms.design.render_page_shell("Film Demo", "en-AU", pulpcms.design.TokenSet {}, html, "")
+        assert(shell.contains("@media (prefers-reduced-motion: reduce)"))
+        assert(shell.contains(".pulp-video-poster-fallback { display: block; }"))
+
+        let csp = pulpcms.design.append_media_src_csp("default-src 'self'; img-src 'self'", ["https://cdn.bordersquirrel.example", "https://evil.example; script-src *", "http://insecure.example"])
+        assert(csp.contains("media-src 'self' https://cdn.bordersquirrel.example"))
+        assert(!csp.contains("script-src *"))
+        assert(!csp.contains("http://insecure.example"))
+
+        let bad_video = pulpcms.design.render_media_stage(pulpcms.design.MediaStageProps {
+            src: "", alt: "Safe fallback", video_mp4: "javascript:alert(1)", poster: "assets/safe-poster.png",
+        })
+        assert(!bad_video.contains("<video"))
+        assert(bad_video.contains("<img src=\"assets/safe-poster.png\""))
+
+        let zero_404 = pulpcms.design.render_media_stage(pulpcms.design.MediaStageProps {
+            src: "", alt: "Empty stage", video_mp4: "assets/demo.mp4",
+        })
+        assert(!zero_404.contains("poster=\"\""))
+        assert(!zero_404.contains("<img src=\"\""))
+
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.Fs.symlink("outside", "linked_assets")?
+        let e_sym = try {
+            let _ = load_cutaway_manifest_toml("linked_assets/manifest.toml")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_sym == MediaError.SymlinkRefused { path: "linked_assets" })
+    }
+}

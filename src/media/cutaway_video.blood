@@ -1,0 +1,415 @@
+namespace pulpcms.media
+
+/// Supported asset kinds produced or consumed by the optional Cutaway 3D product-film pipeline.
+@derive(Copy, Eq, Show)
+pub enum VideoAssetKind { Mp4, Webm, Vtt, Poster }
+
+/// Declarative video specification declared in Markdown frontmatter (`[[videos]]` or `videos:`).
+@derive(Eq, Show)
+pub struct VideoSpec {
+    slug: str, prompt: str = "", url: str = "", duration: u64 = 12,
+    poster: str = "", captions: str = "", slot: str = "media_stage",
+    alt: str = "", aspect: str = "16:9", width: u64 = 1280, height: u64 = 720,
+    captions_lang: str = "en-AU", captions_label: str = "English",
+    autoplay: bool = false, loop_video: bool = false,
+}
+
+/// Deterministic Cutaway brief derived from a validated `VideoSpec` and `DESIGN.md` art direction.
+@derive(Eq, Show)
+pub struct CutawayBrief {
+    source_path: str, slug: str, slot: str, full_prompt: str, source_url: str,
+    duration_s: u64, aspect: str, width: u64, height: u64,
+    poster_target: str, captions_target: str, alt: str, brief_hash: str, brief_json: str,
+}
+
+/// Configuration for optional `cutaway build` invocation and content-addressed manifest output.
+@derive(Eq, Show)
+pub struct CutawayBuildConfig {
+    cutaway_bin: str = "cutaway", assets_dir: str = "assets",
+    output_dir: str = "out/cutaway", manifest_path: str = "assets/manifest.toml", enabled: bool = true,
+}
+
+/// Structured result of an optional Cutaway build invocation.
+@derive(Eq, Show)
+pub struct CutawayBuildResult { slug: str, invoked: bool, brief_path: str, command_args: Vec<str>, stdout: str }
+
+/// Content-addressed Cutaway asset record stored in `assets/manifest.toml`.
+@derive(Eq, Show)
+pub struct CutawayAssetEntry {
+    slug: str, kind: VideoAssetKind, path: str, sha256: str, sha12: str, bytes: u64, mime: str,
+    width: u64 = 0, height: u64 = 0, duration_s: u64 = 0, alt: str = "", provider: str = "cutaway", brief_hash: str = "",
+}
+
+/// Deterministic repository-tracked manifest of Cutaway video, caption, and poster assets.
+@derive(Eq, Show)
+pub struct CutawayManifest { version: u64 = 1, entries: Vec<CutawayAssetEntry> = Vec.new() }
+
+/// Returns the canonical lowercase identifier for a Cutaway asset kind.
+pub fn video_kind_name(kind: VideoAssetKind) -> str {
+    match kind { .Mp4 => "mp4", .Webm => "webm", .Vtt => "vtt", .Poster => "poster" }
+}
+
+/// Parses a Cutaway asset kind string, returning `.None` if unrecognised.
+pub fn parse_video_kind(raw: str) -> Option<VideoAssetKind> {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "mp4" => .Some(.Mp4), "webm" => .Some(.Webm), "vtt" => .Some(.Vtt), "poster" => .Some(.Poster), _ => .None,
+    }
+}
+
+priv fn mime_for_ext(kind: VideoAssetKind, ext: str) -> str {
+    match kind {
+        .Mp4 => "video/mp4", .Webm => "video/webm", .Vtt => "text/vtt",
+        .Poster => match ext { "jpg" => "image/jpeg", "webp" => "image/webp", "avif" => "image/avif", "svg" => "image/svg+xml", _ => "image/png" },
+    }
+}
+
+priv fn ascii_tag_at(data: [u8], offset: u64, len: u64) -> str {
+    if offset + len > data.len() { return "" }
+    try { std.text.from_utf8_slice(data[offset..offset + len])? } catch { _ => "" }
+}
+
+/// Validates container magic bytes for MP4, WebM, WebVTT captions, or poster images.
+pub fn sniff_video_asset_bytes(kind: VideoAssetKind, data: [u8]) -> Option<str> {
+    match kind {
+        .Mp4 => {
+            if data.len() < 12 || ascii_tag_at(data, 4, 4) != "ftyp" { return .None }
+            let brand = ascii_tag_at(data, 8, 4)
+            if brand == "avif" || brand == "avis" { .None } else { .Some("mp4") }
+        }
+        .Webm => if data.len() >= 4 && data[0] == 26 && data[1] == 69 && data[2] == 223 && data[3] == 163 { .Some("webm") } else { .None },
+        .Vtt => {
+            let start: u64 = if data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3 } else { 0 }
+            if ascii_tag_at(data, start, 6) != "WEBVTT" { return .None }
+            let after = start + 6
+            if after < data.len() && data[after] != 32 && data[after] != 9 && data[after] != 10 && data[after] != 13 { return .None }
+            .Some("vtt")
+        }
+        .Poster => match sniff_media_format(data) { .Some(fmt) => .Some(format_extension(fmt)), .None => .None },
+    }
+}
+
+priv fn is_safe_media_ref(raw: str) -> bool {
+    let t = std.text.trim(raw)
+    if t.is_empty() { return true }
+    if t.starts_with("https://") {
+        if t.len() <= 8 { return false }
+        for i in 0..t.len() { let b = t.byte(i); if b <= 32 || b == 127 { return false } }
+        return true
+    }
+    !t.contains(":") && pulpcms.content.is_safe_rel_path(t)
+}
+
+priv fn is_safe_bin_token(bin: str) -> bool {
+    if bin.is_empty() || bin.contains("..") { return false }
+    for i in 0..bin.len() {
+        let b = bin.byte(i)
+        if b <= 32 || b == 127 || b == 47 || b == 92 || b == 59 || b == 124 || b == 38 { return false }
+    }
+    true
+}
+
+priv fn parse_bool_field(field: str, val: str, line: u64) -> bool fails { MediaError } {
+    match std.text.ascii_lower_str(std.text.trim(val)) {
+        "true" => true, "false" => false, _ => fail .InvalidSpec { field: field.clone(), value: val.clone(), line },
+    }
+}
+
+priv fn parse_u64_field(field: str, val: str, line: u64) -> u64 fails { MediaError } {
+    try { std.num.parse_u64(val)? } catch { _ => fail .InvalidSpec { field: field.clone(), value: val.clone(), line } }
+}
+
+priv fn apply_video_kv(mut spec: VideoSpec, key: str, val: str, line: u64) fails { MediaError } {
+    if key == "slug" { spec.slug = val.clone() } else if key == "prompt" { spec.prompt = val.clone() }
+    else if key == "url" { spec.url = val.clone() } else if key == "poster" { spec.poster = val.clone() }
+    else if key == "captions" { spec.captions = val.clone() } else if key == "slot" { spec.slot = val.clone() }
+    else if key == "alt" { spec.alt = val.clone() } else if key == "aspect" { spec.aspect = val.clone() }
+    else if key == "captions_lang" { spec.captions_lang = val.clone() }
+    else if key == "captions_label" { spec.captions_label = val.clone() }
+    else if key == "duration" { spec.duration = parse_u64_field("duration", val, line)? }
+    else if key == "width" { spec.width = parse_u64_field("width", val, line)? }
+    else if key == "height" { spec.height = parse_u64_field("height", val, line)? }
+    else if key == "autoplay" { spec.autoplay = parse_bool_field("autoplay", val, line)? }
+    else if key == "loop" { spec.loop_video = parse_bool_field("loop", val, line)? }
+    else { fail .InvalidSpec { field: key.clone(), value: val.clone(), line } }
+}
+
+priv fn validate_video_spec(spec: VideoSpec, line: u64) fails { MediaError } {
+    if !is_valid_media_slug(spec.slug) { fail .InvalidSpec { field: "slug", value: spec.slug.clone(), line } }
+    if std.text.trim(spec.prompt).is_empty() && std.text.trim(spec.url).is_empty() { fail .InvalidSpec { field: "prompt", value: "prompt or url required", line } }
+    if spec.duration == 0 || spec.duration > 300 { fail .InvalidSpec { field: "duration", value: "${spec.duration}", line } }
+    if !is_safe_media_ref(spec.url) { fail .InvalidSpec { field: "url", value: spec.url.clone(), line } }
+    if !is_safe_media_ref(spec.poster) { fail .InvalidSpec { field: "poster", value: spec.poster.clone(), line } }
+    if !is_safe_media_ref(spec.captions) { fail .InvalidSpec { field: "captions", value: spec.captions.clone(), line } }
+    if !is_valid_aspect(spec.aspect) { fail .InvalidSpec { field: "aspect", value: spec.aspect.clone(), line } }
+    if spec.width == 0 || spec.height == 0 { fail .InvalidSpec { field: "dimensions", value: "${spec.width}x${spec.height}", line } }
+}
+
+/// Parses and validates Cutaway video specs from TOML (`[[videos]]`) or YAML (`videos:`) frontmatter.
+pub fn parse_video_specs(markdown: str, source_path: str) -> Vec<VideoSpec> fails { MediaError } {
+    let blocks = parse_frontmatter_blocks(markdown, "[[videos]]", "videos:")?
+    let out = Vec.new<VideoSpec>(); let seen = Set.new<str>()
+    for block in blocks {
+        let cur = VideoSpec { slug: "" }; let first_line: u64 = 0
+        for kv in block { let (k, v, ln) = kv; if first_line == 0 { first_line = ln }; apply_video_kv(mut cur, k, v, ln)? }
+        validate_video_spec(cur, first_line)?
+        if !seen.insert(cur.slug.clone()) { fail .DuplicateSpec { slot: cur.slug.clone(), path: source_path.clone() } }
+        out.push(cur)
+    }
+    out
+}
+
+priv fn effective_video_alt(spec: VideoSpec) -> str {
+    let a = std.text.trim(spec.alt); if !a.is_empty() { return a }
+    let p = std.text.trim(spec.prompt); if !p.is_empty() { p } else { "Product demonstration video for ${spec.slug}" }
+}
+
+/// Emits a deterministic Cutaway brief with `DESIGN.md` art direction and SHA-256 fingerprint.
+pub fn build_cutaway_brief(
+    source_path: str, spec: VideoSpec, design: pulpcms.design.DesignSpec, assets_dir: str,
+) -> CutawayBrief fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(assets_dir) { fail .UnsafePath { path: assets_dir.clone() } }
+    validate_video_spec(spec, 0)?
+    let art = art_direction_from_design_spec(design)
+    let base_prompt = if std.text.trim(spec.prompt).is_empty() { "Render product film from ${spec.url}" } else { spec.prompt.clone() }
+    let full_prompt = inject_art_direction(base_prompt, art, ""); let alt = effective_video_alt(spec)
+    let poster_target = if !spec.poster.is_empty() { spec.poster.clone() } else { join_media_path(assets_dir, "${spec.slug}.<sha12>.png") }
+    let captions_target = if !spec.captions.is_empty() { spec.captions.clone() } else { join_media_path(assets_dir, "${spec.slug}.<sha12>.vtt") }
+    let hash = sha256_hex("${spec.slug}\n${full_prompt}\nurl=${spec.url}\nduration=${spec.duration}\naspect=${spec.aspect}\nsize=${spec.width}x${spec.height}\nposter=${poster_target}\ncaptions=${captions_target}")
+    let out = std.bytes.Bytes.new(); out.push_str("{")
+    push_json_field(mut out, "source", source_path, false); push_json_field(mut out, "slug", spec.slug, true)
+    push_json_field(mut out, "slot", spec.slot, true); push_json_field(mut out, "prompt", full_prompt, true)
+    push_json_field(mut out, "url", spec.url, true); push_json_u64(mut out, "duration_s", spec.duration, true)
+    push_json_field(mut out, "aspect", spec.aspect, true); push_json_u64(mut out, "width", spec.width, true)
+    push_json_u64(mut out, "height", spec.height, true); push_json_field(mut out, "poster", poster_target, true)
+    push_json_field(mut out, "captions", captions_target, true); push_json_field(mut out, "alt", alt, true)
+    push_json_field(mut out, "brief_hash", hash, true); out.push_str("}")
+    let brief_json = try { out.to_str()? } catch { _ => fail .ManifestParse { message: "failed to encode Cutaway brief as UTF-8" } }
+    CutawayBrief {
+        source_path: source_path.clone(), slug: spec.slug.clone(), slot: spec.slot.clone(),
+        full_prompt, source_url: spec.url.clone(), duration_s: spec.duration, aspect: spec.aspect.clone(),
+        width: spec.width, height: spec.height, poster_target, captions_target, alt, brief_hash: hash, brief_json,
+    }
+}
+
+/// Persists a deterministic Cutaway brief JSON file after refusing any symlinked path segment.
+pub fn write_cutaway_brief(brief: CutawayBrief, briefs_dir: str) -> str needs { std.sys.Fs } fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(briefs_dir) { fail .UnsafePath { path: briefs_dir.clone() } }
+    let short = try { std.text.from_utf8_slice(brief.brief_hash[0..12])? } catch { _ => brief.brief_hash.clone() }
+    let path = join_media_path(briefs_dir, "${brief.slug}.${short}.brief.json")
+    write_safe_text(path, "${brief.brief_json}\n")?; path
+}
+
+/// Validates paths and executable token in a `CutawayBuildConfig`.
+pub fn validate_cutaway_config(cfg: CutawayBuildConfig) fails { MediaError } {
+    if !is_safe_bin_token(cfg.cutaway_bin) { fail .InvalidSpec { field: "cutaway_bin", value: cfg.cutaway_bin.clone(), line: 0 } }
+    if !pulpcms.content.is_safe_rel_path(cfg.assets_dir) { fail .UnsafePath { path: cfg.assets_dir.clone() } }
+    if !pulpcms.content.is_safe_rel_path(cfg.output_dir) { fail .UnsafePath { path: cfg.output_dir.clone() } }
+    if !pulpcms.content.is_safe_rel_path(cfg.manifest_path) { fail .UnsafePath { path: cfg.manifest_path.clone() } }
+}
+
+/// Builds an argv vector (never a shell string) for `cutaway build`.
+pub fn build_cutaway_args(brief_path: str, output_dir: str, spec: VideoSpec) -> Vec<str> fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(brief_path) { fail .UnsafePath { path: brief_path.clone() } }
+    if !pulpcms.content.is_safe_rel_path(output_dir) { fail .UnsafePath { path: output_dir.clone() } }
+    validate_video_spec(spec, 0)?
+    let args = Vec.new<str>()
+    args.push("build"); args.push("--brief"); args.push(brief_path.clone())
+    args.push("--out"); args.push(output_dir.clone()); args.push("--slug"); args.push(spec.slug.clone())
+    args.push("--duration"); args.push("${spec.duration}")
+    args.push("--width"); args.push("${spec.width}"); args.push("--height"); args.push("${spec.height}")
+    if !spec.url.is_empty() { args.push("--url"); args.push(spec.url.clone()) }
+    args
+}
+
+/// Writes the deterministic brief and optionally invokes `cutaway build` through a caller-supplied runner seam.
+pub fn run_cutaway_build_with(
+    cfg: CutawayBuildConfig, brief: CutawayBrief, spec: VideoSpec, briefs_dir: str,
+    run_fn: |std.sys.Command| -> Result<std.sys.Output, MediaError>,
+) -> CutawayBuildResult needs { std.sys.Fs } fails { MediaError } {
+    validate_cutaway_config(cfg)?
+    if !cfg.enabled { return CutawayBuildResult { slug: spec.slug.clone(), invoked: false, brief_path: "", command_args: Vec.new(), stdout: "" } }
+    let brief_path = write_cutaway_brief(brief, briefs_dir)?
+    let args = build_cutaway_args(brief_path, cfg.output_dir, spec)?
+    let cmd = std.sys.command(cfg.cutaway_bin); for a in args { std.sys.arg(mut cmd, a) }
+    let output = run_fn(cmd)?
+    match output.status {
+        .Code { code: 0 } => CutawayBuildResult { slug: spec.slug.clone(), invoked: true, brief_path, command_args: args, stdout: output.stdout },
+        .Code { code } => fail .ProviderError { provider: "cutaway", message: "cutaway exited with code ${code}: ${std.text.trim(output.stderr)}" },
+        other => fail .ProviderError { provider: "cutaway", message: "cutaway terminated abnormally: ${other}" },
+    }
+}
+
+/// Executes optional `cutaway build` via `std.sys.Process.run_status` (hermetic under `std.sys.Process.Test`).
+pub fn run_cutaway_build(
+    cfg: CutawayBuildConfig, brief: CutawayBrief, spec: VideoSpec, briefs_dir: str,
+) -> CutawayBuildResult needs { std.sys.Fs, std.sys.Process } fails { MediaError } {
+    run_cutaway_build_with(cfg, brief, spec, briefs_dir, |cmd: std.sys.Command| {
+        try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(.ProviderError { provider: "cutaway", message: "${e}" }) }
+    })?
+}
+
+priv fn escape_toml_str(val: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b == 92 { out.push_str("\\\\") } else if b == 34 { out.push_str("\\\"") }
+        else if b == 10 { out.push_str("\\n") } else if b == 13 { out.push_str("\\r") }
+        else if b == 9 { out.push_str("\\t") } else if b >= 32 { out.push_byte(b) }
+    }
+    out.finish()
+}
+
+priv fn unescape_toml_str(raw: str) -> str {
+    let out = std.text.Builder.new(); let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 92 && i + 1 < raw.len() {
+            let next = raw.byte(i + 1)
+            if next == 110 { out.push_byte(10) } else if next == 114 { out.push_byte(13) } else if next == 116 { out.push_byte(9) } else { out.push_byte(next) }
+            i = i + 2; continue
+        }
+        out.push_byte(b); i = i + 1
+    }
+    out.finish()
+}
+
+priv fn replace_cutaway_entry(mut manifest: CutawayManifest, move entry: CutawayAssetEntry) {
+    let kept = Vec.with_capacity<CutawayAssetEntry>(manifest.entries.len() + 1)
+    for existing in manifest.entries {
+        if existing.path != entry.path { kept.push(existing.clone()) }
+    }
+    kept.push(move entry)
+    manifest.entries = kept
+}
+
+/// Validates container magic bytes and symlink safety, writes `<assets_dir>/<slug>.<sha12>.<ext>`,
+/// and registers the asset in `manifest`.
+pub fn register_cutaway_asset(
+    mut manifest: CutawayManifest, assets_dir: str, slug: str, kind: VideoAssetKind,
+    bytes: [u8], width: u64, height: u64, duration_s: u64, alt: str, provider: str, brief_hash: str,
+) -> CutawayAssetEntry needs { std.sys.Fs } fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(assets_dir) { fail .UnsafePath { path: assets_dir.clone() } }
+    if !is_valid_media_slug(slug) { fail .InvalidSpec { field: "slug", value: slug.clone(), line: 0 } }
+    if bytes.len() == 0 { fail .EmptyAsset { slug: slug.clone() } }
+    let .Some(ext) = sniff_video_asset_bytes(kind, bytes) else { fail .InvalidAssetFormat { slug: slug.clone(), path: assets_dir.clone() } }
+    let sha256 = sha256_hex(bytes)
+    let sha12 = try { std.text.from_utf8_slice(sha256[0..12])? } catch { _ => sha256.clone() }
+    let rel_path = join_media_path(assets_dir, "${slug}.${sha12}.${ext}")
+    let _ = ensure_no_symlink_chain(rel_path)?
+    let parent = try { std.path.parent(rel_path)? } catch { _ => "" }
+    if !parent.is_empty() && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail .IoError { path: parent, message: "failed to create directory" } }
+    }
+    let owned = Vec.with_capacity<u8>(bytes.len()); for b in bytes { owned.push(b) }
+    try { std.sys.Fs.write(rel_path, owned)? } catch { std.sys.IoError { .. } => fail .IoError { path: rel_path.clone(), message: "failed to write video asset" } }
+    let entry = CutawayAssetEntry {
+        slug: slug.clone(), kind, path: rel_path, sha256, sha12, bytes: bytes.len(),
+        mime: mime_for_ext(kind, ext), width, height, duration_s, alt: alt.clone(), provider: provider.clone(), brief_hash: brief_hash.clone(),
+    }
+    replace_cutaway_entry(mut manifest, entry.clone()); entry
+}
+
+/// Serialises a `CutawayManifest` deterministically as TOML (`assets/manifest.toml`) sorted by path.
+pub fn encode_cutaway_manifest_toml(manifest: CutawayManifest) -> str {
+    let entries = manifest.entries.clone()
+    entries.sort_by(|a, b| compare_str(a.path, b.path))
+    let out = std.text.Builder.new()
+    out.push_line("version = ${manifest.version}")
+    for e in entries {
+        out.push_line("\n[[assets]]")
+        out.push_line("slug = \"${escape_toml_str(e.slug)}\""); out.push_line("kind = \"${video_kind_name(e.kind)}\"")
+        out.push_line("path = \"${escape_toml_str(e.path)}\""); out.push_line("sha256 = \"${escape_toml_str(e.sha256)}\"")
+        out.push_line("sha12 = \"${escape_toml_str(e.sha12)}\""); out.push_line("bytes = ${e.bytes}")
+        out.push_line("mime = \"${escape_toml_str(e.mime)}\""); out.push_line("width = ${e.width}")
+        out.push_line("height = ${e.height}"); out.push_line("duration_s = ${e.duration_s}")
+        out.push_line("alt = \"${escape_toml_str(e.alt)}\""); out.push_line("provider = \"${escape_toml_str(e.provider)}\"")
+        out.push_line("brief_hash = \"${escape_toml_str(e.brief_hash)}\"")
+    }
+    out.finish()
+}
+
+priv fn apply_asset_toml_kv(mut e: CutawayAssetEntry, key: str, raw: str, line: u64) fails { MediaError } {
+    let val = unescape_toml_str(raw)
+    if key == "slug" { e.slug = val }
+    else if key == "kind" { let .Some(k) = parse_video_kind(val) else { fail .ManifestParse { message: "unknown kind '${val}'" } }; e.kind = k }
+    else if key == "path" { e.path = val } else if key == "sha256" { e.sha256 = val } else if key == "sha12" { e.sha12 = val }
+    else if key == "mime" { e.mime = val } else if key == "alt" { e.alt = val } else if key == "provider" { e.provider = val }
+    else if key == "brief_hash" { e.brief_hash = val } else if key == "bytes" { e.bytes = parse_u64_field("bytes", val, line)? }
+    else if key == "width" { e.width = parse_u64_field("width", val, line)? } else if key == "height" { e.height = parse_u64_field("height", val, line)? }
+    else if key == "duration_s" { e.duration_s = parse_u64_field("duration_s", val, line)? }
+    else { fail .ManifestParse { message: "unknown manifest key '${key}' at line ${line}" } }
+}
+
+priv fn validate_asset_entry(e: CutawayAssetEntry, mut seen: Set<str>) fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(e.path) { fail .UnsafePath { path: e.path.clone() } }
+    if !is_valid_media_slug(e.slug) { fail .ManifestParse { message: "invalid slug '${e.slug}'" } }
+    if e.sha256.len() != 64 || e.sha12.len() != 12 || !e.sha256.starts_with(e.sha12) { fail .ManifestParse { message: "invalid digest for '${e.path}'" } }
+    if e.mime.is_empty() { fail .ManifestParse { message: "missing mime for '${e.path}'" } }
+    if !seen.insert(e.path.clone()) { fail .ManifestParse { message: "duplicate asset path '${e.path}'" } }
+}
+
+/// Decodes and validates an `assets/manifest.toml` document, failing closed on invalid schema or unsafe paths.
+pub fn decode_cutaway_manifest_toml(raw: str) -> CutawayManifest fails { MediaError } {
+    let lines = std.text.lines(raw)
+    let version: u64 = 0; let in_asset = false; let has_cur = false
+    let cur = CutawayAssetEntry { slug: "", kind: .Mp4, path: "", sha256: "", sha12: "", bytes: 0, mime: "" }
+    let seen = Set.new<str>(); let entries = Vec.new<CutawayAssetEntry>(); let i: u64 = 0
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if t.is_empty() || t.starts_with("#") { i = i + 1; continue }
+        if t == "[[assets]]" {
+            if has_cur { validate_asset_entry(cur, mut seen)?; entries.push(cur) }
+            cur = CutawayAssetEntry { slug: "", kind: .Mp4, path: "", sha256: "", sha12: "", bytes: 0, mime: "" }
+            has_cur = true; in_asset = true
+        } else if t.starts_with("[") { fail .ManifestParse { message: "unexpected section '${t}' at line ${i + 1}" } }
+        else {
+            let (k, v) = parse_kv_pair(t, 61, i + 1)?
+            if !in_asset && k == "version" { version = parse_u64_field("version", v, i + 1)? }
+            else if in_asset && has_cur { apply_asset_toml_kv(mut cur, k, v, i + 1)? }
+            else { fail .ManifestParse { message: "unexpected key '${k}' at line ${i + 1}" } }
+        }
+        i = i + 1
+    }
+    if has_cur { validate_asset_entry(cur, mut seen)?; entries.push(cur) }
+    if version != 1 { fail .ManifestParse { message: "unsupported manifest version ${version}" } }
+    CutawayManifest { version, entries }
+}
+
+/// Loads `assets/manifest.toml` after refusing symlinked parent directories or leaf files.
+pub fn load_cutaway_manifest_toml(path: str) -> CutawayManifest needs { std.sys.Fs } fails { MediaError } {
+    if !ensure_no_symlink_chain(path)? { return CutawayManifest {} }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return CutawayManifest {}
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "failed to read manifest.toml" }
+        std.Malformed { .. } => fail .ManifestParse { message: "invalid UTF-8 in manifest.toml" }
+    }
+    decode_cutaway_manifest_toml(raw)?
+}
+
+/// Saves `manifest` deterministically as TOML after refusing symlinked parent directories or leaf files.
+pub fn save_cutaway_manifest_toml(manifest: CutawayManifest, path: str) needs { std.sys.Fs } fails { MediaError } {
+    write_safe_text(path, encode_cutaway_manifest_toml(manifest))?
+}
+
+/// Looks up the most recent registered Cutaway asset matching `slug` and `kind`.
+pub fn find_cutaway_asset(manifest: CutawayManifest, slug: str, kind: VideoAssetKind) -> Option<CutawayAssetEntry> {
+    let i = manifest.entries.len()
+    while i > 0 { i = i - 1; if manifest.entries[i].slug == slug && manifest.entries[i].kind == kind { return .Some(manifest.entries[i].clone()) } }
+    .None
+}
+
+/// Builds `MediaStageProps` from a `VideoSpec`, registered `manifest.toml` entries, and fallback poster.
+pub fn media_stage_props_from_cutaway(
+    spec: VideoSpec, manifest: CutawayManifest, fallback_poster: str,
+) -> pulpcms.design.MediaStageProps {
+    let mp4 = match find_cutaway_asset(manifest, spec.slug, .Mp4) { .Some(e) => e.path, .None => if spec.url.ends_with(".mp4") { spec.url.clone() } else { "" } }
+    let webm = match find_cutaway_asset(manifest, spec.slug, .Webm) { .Some(e) => e.path, .None => if spec.url.ends_with(".webm") { spec.url.clone() } else { "" } }
+    let vtt = match find_cutaway_asset(manifest, spec.slug, .Vtt) { .Some(e) => e.path, .None => spec.captions.clone() }
+    let poster = match find_cutaway_asset(manifest, spec.slug, .Poster) { .Some(e) => e.path, .None => if !spec.poster.is_empty() { spec.poster.clone() } else { fallback_poster.clone() } }
+    pulpcms.design.MediaStageProps {
+        src: poster.clone(), alt: effective_video_alt(spec), caption: "", width: spec.width, height: spec.height,
+        video_mp4: mp4, video_webm: webm, poster, captions_vtt: vtt,
+        captions_lang: spec.captions_lang.clone(), captions_label: spec.captions_label.clone(),
+        autoplay: spec.autoplay, loop_video: spec.loop_video, muted: true, controls: true,
+    }
+}

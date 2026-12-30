@@ -326,16 +326,88 @@ pub fn render_footer(p: FooterProps) -> str {
     out.finish()
 }
 
-/// Properties for the `media_stage` editorial image showcase.
+/// Properties for the `media_stage` editorial image or responsive video showcase.
 @derive(Eq, Show)
-pub struct MediaStageProps { src: str, alt: str, caption: str = "", width: u64 = 0, height: u64 = 0 }
+pub struct MediaStageProps {
+    src: str, alt: str, caption: str = "", width: u64 = 0, height: u64 = 0,
+    video_mp4: str = "", video_webm: str = "", poster: str = "",
+    captions_vtt: str = "", captions_lang: str = "en-AU", captions_label: str = "English",
+    autoplay: bool = false, loop_video: bool = false, muted: bool = true,
+    controls: bool = true, preload: str = "metadata",
+}
 
-/// Renders a semantic media stage figure with mandatory escaped `alt` text and optional dimensions.
+priv fn safe_preload_mode(mode: str) -> str {
+    match std.text.ascii_lower_str(std.text.trim(mode)) {
+        "none" => "none", "auto" => "auto", _ => "metadata",
+    }
+}
+
+priv fn is_safe_csp_origin(origin: str) -> bool {
+    let t = std.text.trim(origin)
+    if !t.starts_with("https://") || t.len() <= 8 || t.contains("*") { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b <= 32 || b == 59 || b == 127 || b == 39 || b == 34 { return false }
+    }
+    true
+}
+
+/// Builds a strict CSP `media-src` directive allowing `'self'` plus validated HTTPS origins.
+pub fn media_csp_directive(extra_origins: [str]) -> str {
+    let out = std.text.Builder.new(); out.push_str("media-src 'self'")
+    for origin in extra_origins { if is_safe_csp_origin(origin) { out.push_str(" ${std.text.trim(origin)}") } }
+    out.finish()
+}
+
+/// Safely injects or replaces the `media-src` directive within an existing CSP header value.
+pub fn append_media_src_csp(base_csp: str, extra_origins: [str]) -> str {
+    let directive = media_csp_directive(extra_origins)
+    let out = std.text.Builder.new(); let replaced = false
+    for part in std.text.split(base_csp, ";") {
+        let t = std.text.trim(part); if t.is_empty() { continue }
+        if out.len() > 0 { out.push_str("; ") }
+        if std.text.ascii_lower_str(t).starts_with("media-src") { out.push_str(directive); replaced = true } else { out.push_str(t) }
+    }
+    if !replaced { if out.len() > 0 { out.push_str("; ") }; out.push_str(directive) }
+    out.finish()
+}
+
+/// Returns responsive CSS for `media_stage` videos including `prefers-reduced-motion` poster fallback.
+pub fn media_stage_css() -> str {
+    ".pulp-video-stage { max-width: 100%; }\n.pulp-video, .pulp-video-poster-fallback { width: 100%; height: auto; display: block; }\n.pulp-video-poster-fallback { display: none; }\n@media (prefers-reduced-motion: reduce) { .pulp-video { display: none; } .pulp-video-poster-fallback { display: block; } }\n"
+}
+
+priv fn render_video_stage_inner(mut out: std.text.Builder, p: MediaStageProps, mp4: str, webm: str, poster_src: str, dims: str) {
+    let p_attr = if !poster_src.is_empty() { " poster=\"${poster_src}\"" } else { "" }
+    let flags = "${if p.controls { " controls" } else { "" }}${if p.muted || p.autoplay { " muted" } else { "" }}${if p.loop_video { " loop" } else { "" }}${if p.autoplay { " data-autoplay=\"reduced-motion-safe\"" } else { "" }}"
+    out.push_str("<figure class=\"pulp-media-stage pulp-video-stage\">\n")
+    out.push_str("  <video class=\"pulp-video\"${dims}${p_attr}${flags} playsinline preload=\"${safe_preload_mode(p.preload)}\" aria-label=\"${esc(p.alt)}\">\n")
+    if !webm.is_empty() { out.push_str("    <source src=\"${webm}\" type=\"video/webm\" />\n") }
+    if !mp4.is_empty() { out.push_str("    <source src=\"${mp4}\" type=\"video/mp4\" />\n") }
+    let vtt = safe_uri(p.captions_vtt)
+    if !vtt.is_empty() {
+        let clang = if p.captions_lang.is_empty() { "en-AU" } else { p.captions_lang.clone() }
+        let clabel = if p.captions_label.is_empty() { "English" } else { p.captions_label.clone() }
+        out.push_str("    <track kind=\"captions\" src=\"${vtt}\" srclang=\"${esc(clang)}\" label=\"${esc(clabel)}\" default />\n")
+    }
+    if !poster_src.is_empty() { out.push_str("    <img src=\"${poster_src}\" alt=\"${esc(p.alt)}\"${dims} loading=\"lazy\" />\n") }
+    out.push_str("  </video>\n")
+    if !poster_src.is_empty() { out.push_str("  <img class=\"pulp-video-poster-fallback\" src=\"${poster_src}\" alt=\"${esc(p.alt)}\"${dims} loading=\"lazy\" />\n") }
+}
+
+/// Renders a semantic media stage figure supporting images or responsive `<video>` with captions,
+/// `prefers-reduced-motion` static fallback, and zero-404 poster handling.
 pub fn render_media_stage(p: MediaStageProps) -> str {
     let dims = if p.width > 0 && p.height > 0 { " width=\"${p.width}\" height=\"${p.height}\"" } else { "" }
+    let mp4 = safe_uri(p.video_mp4); let webm = safe_uri(p.video_webm)
+    let poster_src = if !p.poster.is_empty() { safe_uri(p.poster) } else { safe_uri(p.src) }
     let out = std.text.Builder.new()
-    out.push_str("<figure class=\"pulp-media-stage\">\n")
-    out.push_str("  <img src=\"${safe_uri(p.src)}\" alt=\"${esc(p.alt)}\"${dims} loading=\"lazy\" />\n")
+    if !mp4.is_empty() || !webm.is_empty() {
+        render_video_stage_inner(mut out, p, mp4, webm, poster_src, dims)
+    } else {
+        out.push_str("<figure class=\"pulp-media-stage\">\n")
+        if !poster_src.is_empty() { out.push_str("  <img src=\"${poster_src}\" alt=\"${esc(p.alt)}\"${dims} loading=\"lazy\" />\n") }
+    }
     if !p.caption.is_empty() { out.push_str("  <figcaption>${esc(p.caption)}</figcaption>\n") }
     out.push_str("</figure>\n")
     out.finish()
@@ -380,7 +452,8 @@ pub fn render_page_shell(title: str, lang: str, tokens: TokenSet, body_html: str
     out.push_str("  <meta charset=\"utf-8\" />\n")
     out.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n")
     out.push_str("  <title>${esc(title)}</title>\n")
-    out.push_str("  <style>\n${tokens_to_css(tokens)}body { margin: 0; background: ${bg_v}; color: ${fg_v}; font-family: ${font_v}; }\n  </style>\n")
+    let extra_css = if body_html.contains("pulp-video-stage") { media_stage_css() } else { "" }
+    out.push_str("  <style>\n${tokens_to_css(tokens)}body { margin: 0; background: ${bg_v}; color: ${fg_v}; font-family: ${font_v}; }\n${extra_css}  </style>\n")
     if !json_ld.is_empty() {
         out.push_str("  <script type=\"application/ld+json\">${json_ld}</script>\n")
     }
