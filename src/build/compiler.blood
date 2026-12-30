@@ -282,6 +282,22 @@ priv fn load_design_tokens(ds: pulpcms.config.DesignSystem) -> pulpcms.design.To
     }
 }
 
+priv fn load_sibling_custom_css(styles_path: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    if styles_path.is_empty() { return "" }
+    let custom_path = join_rel_path(parent_rel_dir(styles_path), "custom.css")
+    require_safe_path(custom_path)?
+    reject_symlink_chain("", custom_path)?
+    if !ensure_no_symlink(custom_path)? { return "" }
+    let css = try { std.sys.Fs.read_text(custom_path)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: custom_path, message: "failed to read custom stylesheet" }
+        std.Malformed { .. } => fail .Design { message: "invalid UTF-8 in custom stylesheet" }
+    }
+    if std.text.ascii_lower_str(css).contains("</style") {
+        fail .Design { message: "custom.css must not contain </style>" }
+    }
+    css
+}
+
 /// Compiles a single site into its configured `output_dir` with full web-hygiene and AI-discovery outputs.
 pub fn compile_site(
     manifest: pulpcms.config.Manifest,
@@ -299,6 +315,7 @@ pub fn compile_site(
         e => fail .Design { message: "${e}" }
     }
     let tokens = load_design_tokens(ds)?
+    let custom_css = load_sibling_custom_css(ds.styles_path)?
     let graph = try { pulpcms.content.build_site_graph(site.content_dir, site.assets_dir)? } catch {
         pulpcms.content.ContentError.SymlinkRefused { path } => fail .SymlinkRefused { path }
         pulpcms.content.ContentError.UnsafePath { path } => fail .UnsafePath { path }
@@ -323,7 +340,7 @@ pub fn compile_site(
     for node in graph.nodes {
         if node.frontmatter.status == pulpcms.content.ContentStatus.Published {
             let out_rel = page_output_path(node.frontmatter.slug)
-            let html = render_full_page_html(site, tokens, node)
+            let html = render_full_page_html_with_css(site, tokens, node, custom_css)
             write_output_file(site.output_dir, out_rel, html, mut emitted)?
             pages_written = pages_written + 1
         }
@@ -352,8 +369,7 @@ pub fn compile_all(
     reports
 }
 
-/// Loads `manifest_path`, parses optional web-hygiene sections, and builds all sites (or `site_filter`).
-pub fn run_build_from_file(
+priv fn run_build_rel(
     manifest_path: str,
     site_filter: str,
 ) -> Vec<BuildReport> needs { std.sys.Fs } fails { BuildError } {
@@ -373,6 +389,22 @@ pub fn run_build_from_file(
         let reports = Vec.new<BuildReport>()
         reports.push(compile_site(manifest, site_filter, hygiene)?)
         reports
+    }
+}
+
+/// Loads `manifest_path`, parses optional web-hygiene sections, and builds all sites (or `site_filter`).
+/// Absolute manifest paths are split into `(repo_root, rel_manifest)` and executed inside `RepoRootFs`.
+pub fn run_build_from_file(
+    manifest_path: str,
+    site_filter: str,
+) -> Vec<BuildReport> needs { std.sys.Fs } fails { BuildError } {
+    let (repo_root, rel_manifest) = split_manifest_repo(manifest_path)?
+    if repo_root.is_empty() {
+        return run_build_rel(rel_manifest, site_filter)?
+    }
+    let _ = ensure_no_symlink(repo_root)?
+    provide { RepoRootFs(repo_root) } {
+        run_build_rel(rel_manifest, site_filter)?
     }
 }
 

@@ -146,3 +146,212 @@ styles_path = "design/docs.toml"
         assert(!html.contains("#1d4ed8"))
     }
 }
+
+priv layer DecoyCwdFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        std.sys.Fs.read(if path.starts_with("/") { path.clone() } else { "/other_cwd/${path}" })?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sys.Fs.read_text(if path.starts_with("/") { path.clone() } else { "/other_cwd/${path}" })?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write(if path.starts_with("/") { path.clone() } else { "/other_cwd/${path}" }, bytes)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.sys.Fs.list(if dir.starts_with("/") { dir.clone() } else if dir.is_empty() || dir == "." { "/other_cwd" } else { "/other_cwd/${dir}" })?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat(if path.starts_with("/") { path.clone() } else if path.is_empty() || path == "." { "/other_cwd" } else { "/other_cwd/${path}" })?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        std.sys.Fs.exists(if path.starts_with("/") { path.clone() } else { "/other_cwd/${path}" })?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(if path.starts_with("/") { path.clone() } else { "/other_cwd/${path}" })?
+    }
+    ..
+}
+
+priv fn seed_abs_repo(root: str) needs { std.sys.Fs } {
+    let manifest = "[workspace]\nname = \"abs\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n[design]\nstyles_path = \"design/tokens.toml\"\n[sites.main]\ntitle = \"Abs Site\"\nbase_url = \"https://abs.example\"\n"
+    let home_md = "---\ntitle: Home\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Abs repo test.\n---\n# Home\n\n![Logo](logo.png)\n"
+    let _ = try { std.sys.Fs.make_dir_all("${root}/content")? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all("${root}/assets")? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all("${root}/design")? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/pulp.toml", manifest)? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/content/index.md", home_md)? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/assets/logo.png", "PNG")? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/design/tokens.toml", "[colours]\naccent = \"#BE123C\"\n")? } catch { _ => () }
+}
+
+test "emits responsive token-driven layout CSS sibling custom.css and decoding async imgs" {
+    let manifest_raw = "[design]\nstyles_path = \"design/tokens.toml\"\n[sites.main]\ntitle = \"Squirrel\"\nbase_url = \"https://sq.example\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n"
+    let home_md = "---\ntitle: Squirrel Home\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Responsive CSS test.\n---\n# Welcome at the café\n\n![Hero](hero.png)\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.make_dir_all("design")?
+        std.sys.write_text("content/index.md", home_md)?
+        std.sys.write_text("assets/hero.png", "PNG")?
+        std.sys.write_text("design/tokens.toml", "[colours]\nbg = \"#07080B\"\ntext = \"#F4F4F5\"\naccent = \"#BE123C\"\n")?
+        std.sys.write_text("design/custom.css", ".custom-banner { letter-spacing: 0.04em; }\n")?
+
+        let _ = compile_site(manifest, "main", HygieneConfig {})?
+        let html = std.sys.Fs.read_text("dist/index.html")?
+        assert(html.contains("var(${pulpcms.design.pulp_var("container-max")})"))
+        assert(html.contains("header nav"))
+        assert(html.contains("var(${pulpcms.design.pulp_var("font-heading")})"))
+        assert(html.contains("var(${pulpcms.design.pulp_var("font-mono")})"))
+        assert(html.contains(".pulp-btn"))
+        assert(html.contains(".pulp-card"))
+        assert(html.contains("img { max-width: 100%; height: auto;"))
+        assert(html.contains("table {"))
+        assert(html.contains(":focus-visible {"))
+        assert(html.contains("footer {"))
+        assert(html.contains("@media (max-width: 640px)"))
+        assert(html.contains("prefers-reduced-motion: reduce"))
+        assert(html.contains(".custom-banner { letter-spacing: 0.04em; }"))
+        assert(html.contains("<img src=\"hero.png\" alt=\"Hero\" decoding=\"async\" />"))
+        assert(html.contains("Welcome at the café"))
+
+        let not_found = std.sys.Fs.read_text("dist/404.html")?
+        assert(not_found.contains("<html lang=\"en-AU\">"))
+        assert(not_found.contains("<main>"))
+        assert(not_found.contains("<h1>404 — Page not found</h1>"))
+    }
+    assert(enhance_img_tags("<img src=\"a.png\" alt=\"a > b\" decoding=\"sync\" />") == "<img src=\"a.png\" alt=\"a > b\" decoding=\"sync\" />")
+    assert(enhance_img_tags("<img src=\"a.png\" alt=\"a > b\" width=\"10\" height=\"20\">") == "<img src=\"a.png\" alt=\"a > b\" width=\"10\" height=\"20\" decoding=\"async\">")
+    assert(enhance_img_tags("<img src=\"café.png\" alt=\"café\"/>") == "<img src=\"café.png\" alt=\"café\" decoding=\"async\" />")
+    assert(enhance_img_tags("<img data-decoding=\"sync\" src=\"a.png\" alt=\"x\" />") == "<img data-decoding=\"sync\" src=\"a.png\" alt=\"x\" decoding=\"async\" />")
+}
+
+test "refuses symlinked or style-breaking sibling custom.css" {
+    let manifest_raw = "[design]\nstyles_path = \"design/tokens.toml\"\n[sites.main]\ntitle = \"S\"\nbase_url = \"https://s.example\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n"
+    let home_md = "---\ntitle: Home\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Test.\n---\n# Hi\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("design")?
+        std.sys.write_text("content/index.md", home_md)?
+        std.sys.write_text("design/tokens.toml", "[colours]\naccent = \"#BE123C\"\n")?
+        std.sys.write_text("design/custom.css", "body { } </style><script>alert(1)</script>")?
+        let e_break = try { let _ = compile_site(manifest, "main", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.Design { .. })
+            "ok"
+        }}
+        assert(e_break == "ok")
+
+        std.sys.Fs.remove("design/custom.css")?
+        std.sys.write_text("secret.css", "body {}")?
+        std.sys.Fs.symlink("secret.css", "design/custom.css")?
+        let e_sym = try { let _ = compile_site(manifest, "main", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.SymlinkRefused { path: "design/custom.css" })
+            "ok"
+        }}
+        assert(e_sym == "ok")
+    }
+}
+
+test "builds absolute repo path from different cwd while confining symlinks and traversal" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/other_cwd")?
+        seed_abs_repo("/abs_repo")
+        provide { DecoyCwdFs } {
+            let reports = run_build_from_file("/abs_repo/pulp.toml", "")?
+            assert(reports.len() == 1)
+            assert(reports[0].pages_written == 1)
+            assert(reports[0].assets_copied == 1)
+        }
+        let html = std.sys.Fs.read_text("/abs_repo/dist/index.html")?
+        assert(html.contains("#BE123C"))
+        assert(html.contains("decoding=\"async\""))
+        assert(!std.sys.Fs.exists("/other_cwd/dist")?)
+
+        let e_root_trav = try { let _ = run_build_from_file("/abs_repo/../escape/pulp.toml", "")?; "bad" } catch { e => {
+            assert(e is BuildError.UnsafePath { .. })
+            "ok"
+        }}
+        assert(e_root_trav == "ok")
+
+        let e_slash = try { let _ = run_build_from_file("/", "")?; "bad" } catch { e => {
+            assert(e is BuildError.UnsafePath { .. })
+            "ok"
+        }}
+        assert(e_slash == "ok")
+
+        std.sys.Fs.symlink("/abs_repo", "/sym_repo")?
+        provide { DecoyCwdFs } {
+            let e_sym_root = try { let _ = run_build_from_file("/sym_repo/pulp.toml", "")?; "bad" } catch { e => {
+                assert(e is BuildError.SymlinkRefused { path: "/sym_repo" })
+                "ok"
+            }}
+            assert(e_sym_root == "ok")
+        }
+
+        // Symlinked asset inside absolute --repo must fail from a different cwd.
+        seed_abs_repo("/repo_asset_sym")
+        std.sys.write_text("/secret.png", "SECRET")?
+        std.sys.Fs.remove("/repo_asset_sym/assets/logo.png")?
+        std.sys.Fs.symlink("/secret.png", "/repo_asset_sym/assets/logo.png")?
+        provide { DecoyCwdFs } {
+            let e_asset = try { let _ = run_build_from_file("/repo_asset_sym/pulp.toml", "")?; "bad" } catch { e => {
+                assert(e is BuildError.SymlinkRefused { .. })
+                "ok"
+            }}
+            assert(e_asset == "ok")
+        }
+
+        // Symlinked content file inside absolute --repo must fail from a different cwd.
+        seed_abs_repo("/repo_content_sym")
+        std.sys.write_text("/secret.md", "---\ntitle: S\nslug: index\ndate: 2026-12-30\nstatus: published\n---\n# S\n")?
+        std.sys.Fs.remove("/repo_content_sym/content/index.md")?
+        std.sys.Fs.symlink("/secret.md", "/repo_content_sym/content/index.md")?
+        provide { DecoyCwdFs } {
+            let e_content = try { let _ = run_build_from_file("/repo_content_sym/pulp.toml", "")?; "bad" } catch { e => {
+                assert(e is BuildError.SymlinkRefused { .. })
+                "ok"
+            }}
+            assert(e_content == "ok")
+        }
+
+        // Symlinked output path inside absolute --repo must fail from a different cwd.
+        seed_abs_repo("/repo_out_sym")
+        std.sys.Fs.make_dir_all("/outside_dist")?
+        std.sys.Fs.symlink("/outside_dist", "/repo_out_sym/dist")?
+        provide { DecoyCwdFs } {
+            let e_out = try { let _ = run_build_from_file("/repo_out_sym/pulp.toml", "")?; "bad" } catch { e => {
+                assert(e is BuildError.SymlinkRefused { path: "dist" })
+                "ok"
+            }}
+            assert(e_out == "ok")
+        }
+
+        // Relative traversal inside absolute --repo manifest must fail closed.
+        seed_abs_repo("/repo_trav")
+        std.sys.write_text("/repo_trav/pulp.toml", "[sites.main]\ntitle = \"T\"\nbase_url = \"https://t.example\"\ncontent_dir = \"../escape\"\n")?
+        provide { DecoyCwdFs } {
+            let e_trav = try { let _ = run_build_from_file("/repo_trav/pulp.toml", "")?; "bad" } catch { e => {
+                assert(e is BuildError.Manifest { .. } || e is BuildError.UnsafePath { path: "../escape" })
+                "ok"
+            }}
+            assert(e_trav == "ok")
+        }
+    }
+}
+
+test "RepoRootFs confines direct filesystem calls and rejects traversal or escape" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/confined/sub")?
+        std.sys.write_text("/confined/sub/file.txt", "ok")?
+        std.sys.write_text("/outside.txt", "nope")?
+        provide { RepoRootFs("/confined") } {
+            assert(std.sys.Fs.read_text("sub/file.txt")? == "ok")
+            assert(std.sys.Fs.lstat("sub/file.txt")?.kind == std.sys.FileKind.File)
+            let e_trav = try { let _ = std.sys.Fs.read_text("../outside.txt")?; "bad" } catch { _ => "ok" }
+            assert(e_trav == "ok")
+            let e_abs = try { let _ = std.sys.Fs.lstat("/outside.txt")?; "bad" } catch { _ => "ok" }
+            assert(e_abs == "ok")
+        }
+    }
+}

@@ -1,0 +1,255 @@
+namespace pulpcms.build
+
+/// Emits the built-in responsive, WCAG-compliant layout stylesheet driven by `--pulp-*` tokens.
+pub fn layout_stylesheet() -> str {
+    let bg = "var(${pulpcms.design.pulp_var("bg")})"
+    let surface = "var(${pulpcms.design.pulp_var("surface")})"
+    let text = "var(${pulpcms.design.pulp_var("text")})"
+    let muted = "var(${pulpcms.design.pulp_var("text-muted")})"
+    let accent = "var(${pulpcms.design.pulp_var("accent")})"
+    let accent_ink = "var(${pulpcms.design.pulp_var("accent-ink")})"
+    let border = "var(${pulpcms.design.pulp_var("border")})"
+    let font_h = "var(${pulpcms.design.pulp_var("font-heading")})"
+    let font_b = "var(${pulpcms.design.pulp_var("font-body")})"
+    let font_m = "var(${pulpcms.design.pulp_var("font-mono")})"
+    let scale_base = "var(${pulpcms.design.pulp_var("scale-base")})"
+    let r_sm = "var(${pulpcms.design.pulp_var("radius-sm")})"
+    let r_md = "var(${pulpcms.design.pulp_var("radius-md")})"
+    let r_lg = "var(${pulpcms.design.pulp_var("radius-lg")})"
+    let container = "var(${pulpcms.design.pulp_var("container-max")})"
+    let dur_fast = "var(${pulpcms.design.pulp_var("duration-fast")})"
+    let easing = "var(${pulpcms.design.pulp_var("easing")})"
+
+    let out = std.text.Builder.new()
+    out.push_line("*, *::before, *::after { box-sizing: border-box; }")
+    out.push_line("html { font-size: 100%; scroll-behavior: smooth; }")
+    out.push_line("body { margin: 0; background: ${bg}; color: ${text}; font-family: ${font_b}; font-size: ${scale_base}; line-height: 1.65; }")
+    out.push_line("header { background: ${surface}; color: ${text}; border-bottom: 1px solid ${border}; }")
+    out.push_line("header nav, main, footer { width: 100%; max-width: ${container}; margin: 0 auto; padding: 0 1.25rem; }")
+    out.push_line("header nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; padding-top: 1rem; padding-bottom: 1rem; }")
+    out.push_line("header nav a { color: ${text}; font-family: ${font_h}; font-weight: 700; text-decoration: none; }")
+    out.push_line("header nav a:hover { color: ${accent}; text-decoration: underline; }")
+    out.push_line("main { padding-top: 2.25rem; padding-bottom: 3rem; }")
+    out.push_line("article { max-width: 68ch; }")
+    out.push_line("h1, h2, h3, h4, h5, h6 { font-family: ${font_h}; line-height: 1.25; margin: 1.75rem 0 0.75rem; color: ${text}; }")
+    out.push_line("h1 { font-size: clamp(1.9rem, 3.8vw, 2.75rem); margin-top: 0; letter-spacing: -0.02em; }")
+    out.push_line("h2 { font-size: clamp(1.45rem, 2.8vw, 2rem); }")
+    out.push_line("h3 { font-size: clamp(1.2rem, 2vw, 1.5rem); }")
+    out.push_line("p, ul, ol, blockquote, pre, table { margin: 0 0 1.25rem; }")
+    out.push_line("ul, ol { padding-left: 1.5rem; }")
+    out.push_line("li { margin-bottom: 0.35rem; }")
+    out.push_line("a { color: ${accent}; text-underline-offset: 0.18em; transition: color ${dur_fast} ${easing}; }")
+    out.push_line("a:hover { text-decoration-thickness: 2px; }")
+    out.push_line(".pulp-btn { display: inline-block; padding: 0.65rem 1.25rem; background: ${accent}; color: ${accent_ink}; border: 1px solid ${accent}; border-radius: ${r_md}; font-weight: 600; text-decoration: none; transition: opacity ${dur_fast} ${easing}; }")
+    out.push_line(".pulp-btn:hover { opacity: 0.9; text-decoration: none; }")
+    out.push_line(".pulp-card, .pulp-bento-tile, .pulp-tier { background: ${surface}; color: ${text}; border: 1px solid ${border}; border-radius: ${r_lg}; padding: 1.25rem; }")
+    out.push_line("blockquote { background: ${surface}; color: ${text}; border-left: 4px solid ${accent}; border-radius: 0 ${r_sm} ${r_sm} 0; padding: 0.85rem 1.25rem; }")
+    out.push_line("img { max-width: 100%; height: auto; display: block; border-radius: ${r_sm}; }")
+    out.push_line("code { font-family: ${font_m}; font-size: 0.9em; background: ${surface}; color: ${text}; border: 1px solid ${border}; padding: 0.1rem 0.35rem; border-radius: ${r_sm}; }")
+    out.push_line("pre { background: ${surface}; color: ${text}; border: 1px solid ${border}; border-radius: ${r_md}; padding: 1rem 1.15rem; overflow-x: auto; line-height: 1.5; }")
+    out.push_line("pre code { background: transparent; border: 0; padding: 0; border-radius: 0; font-size: 0.875em; }")
+    out.push_line("table { width: 100%; border-collapse: collapse; background: ${surface}; color: ${text}; border: 1px solid ${border}; }")
+    out.push_line("th, td { padding: 0.65rem 0.85rem; border: 1px solid ${border}; text-align: left; }")
+    out.push_line("th { background: ${surface}; color: ${text}; font-family: ${font_h}; }")
+    out.push_line("hr { border: 0; border-top: 1px solid ${border}; margin: 2rem 0; }")
+    out.push_line(":focus-visible { outline: 2px solid ${accent}; outline-offset: 2px; border-radius: ${r_sm}; }")
+    out.push_line("footer { background: ${surface}; color: ${muted}; border-top: 1px solid ${border}; padding-top: 1.5rem; padding-bottom: 1.5rem; font-size: 0.925rem; }")
+    out.push_line("footer p { margin: 0; }")
+    out.push_line("@media (max-width: 640px) { header nav, main, footer { padding-left: 1rem; padding-right: 1rem; } main { padding-top: 1.5rem; } }")
+    out.push_line("@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } a, .pulp-btn { transition: none; } }")
+    out.finish()
+}
+
+priv fn is_html_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_img_open(low: str, pos: u64) -> bool {
+    if pos + 4 > low.len() { return false }
+    if low.byte(pos) != 60 || low.byte(pos + 1) != 105 || low.byte(pos + 2) != 109 || low.byte(pos + 3) != 103 {
+        return false
+    }
+    if pos + 4 == low.len() { return true }
+    let nx = low.byte(pos + 4)
+    is_html_ws(nx) || nx == 62 || nx == 47
+}
+
+priv fn find_tag_end(html: str, start: u64) -> u64 {
+    let quote: u8 = 0
+    let i = start
+    while i < html.len() {
+        let b = html.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 62 {
+            return i
+        }
+        i = i + 1
+    }
+    html.len()
+}
+
+priv fn has_attr_ci(low_tag: str, attr: str) -> bool {
+    let pos: u64 = 0
+    while pos + attr.len() < low_tag.len() {
+        let idx = try { std.text.find_from(low_tag, attr, pos)? } catch { _ => return false }
+        let ok_before = idx == 0 || is_html_ws(low_tag.byte(idx - 1)) || low_tag.byte(idx - 1) == 47
+        let after = idx + attr.len()
+        if ok_before && after < low_tag.len() && low_tag.byte(after) == 61 { return true }
+        pos = after
+    }
+    false
+}
+
+priv fn write_img_with_decoding(mut out: std.bytes.Bytes, html: str, pos: u64, gt: u64) {
+    let raw: [u8] = html
+    let end = gt
+    while end > pos + 4 && is_html_ws(raw[end - 1]) { end = end - 1 }
+    if end > pos + 4 && raw[end - 1] == 47 {
+        let slash = end - 1
+        out.push_bytes(raw[pos..slash])
+        if slash > pos && !is_html_ws(raw[slash - 1]) { out.push_str(" ") }
+        out.push_str("decoding=\"async\" ")
+        out.push_bytes(raw[slash..gt + 1])
+    } else {
+        out.push_bytes(raw[pos..gt])
+        out.push_str(" decoding=\"async\">")
+    }
+}
+
+/// Injects `decoding="async"` onto compiled `<img>` elements that omit an explicit `decoding` attribute.
+pub fn enhance_img_tags(html: str) -> str {
+    let low = std.text.ascii_lower_str(html)
+    let raw: [u8] = html
+    let out = std.bytes.Bytes.with_capacity(html.len() + 32)
+    let copied: u64 = 0
+    let pos: u64 = 0
+    while pos < low.len() {
+        let lt = std.text.find_byte_in(low, pos, low.len(), 60)
+        if lt >= low.len() { break }
+        if !is_img_open(low, lt) {
+            pos = lt + 1
+            continue
+        }
+        let gt = find_tag_end(html, lt + 4)
+        if gt >= html.len() { break }
+        let inner = try { std.text.from_utf8_slice(low[lt + 4..gt])? } catch { _ => "" }
+        if !has_attr_ci(inner, "decoding") {
+            out.push_bytes(raw[copied..lt])
+            write_img_with_decoding(mut out, html, lt, gt)
+            copied = gt + 1
+        }
+        pos = gt + 1
+    }
+    if copied == 0 { return html.clone() }
+    out.push_bytes(raw[copied..raw.len()])
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => html.clone() }
+}
+
+/// Validates and splits `manifest_path` into `(repo_root, rel_manifest)`.
+/// Relative paths return `("", manifest_path)`; absolute paths confine all subsequent I/O to `repo_root`.
+pub fn split_manifest_repo(manifest_path: str) -> (str, str) fails { BuildError } {
+    if !manifest_path.starts_with("/") {
+        if !pulpcms.content.is_safe_rel_path(manifest_path) {
+            fail .UnsafePath { path: manifest_path.clone() }
+        }
+        return ("", manifest_path.clone())
+    }
+    if manifest_path == "/" { fail .UnsafePath { path: manifest_path.clone() } }
+    let body = try { std.text.from_utf8_slice(manifest_path[1..manifest_path.len()])? } catch {
+        _ => fail .UnsafePath { path: manifest_path.clone() }
+    }
+    if !pulpcms.content.is_safe_rel_path(body) {
+        fail .UnsafePath { path: manifest_path.clone() }
+    }
+    let last_slash: u64 = 0
+    for i in 0..manifest_path.len() {
+        if manifest_path.byte(i) == 47 { last_slash = i }
+    }
+    let repo_root = if last_slash == 0 {
+        "/"
+    } else {
+        try { std.text.from_utf8_slice(manifest_path[0..last_slash])? } catch {
+            _ => fail .UnsafePath { path: manifest_path.clone() }
+        }
+    }
+    let rel_manifest = try { std.text.from_utf8_slice(manifest_path[last_slash + 1..manifest_path.len()])? } catch {
+        _ => fail .UnsafePath { path: manifest_path.clone() }
+    }
+    if !pulpcms.content.is_safe_rel_path(rel_manifest) {
+        fail .UnsafePath { path: manifest_path.clone() }
+    }
+    (repo_root, rel_manifest)
+}
+
+priv fn map_repo_path(root: str, path: str) -> str fails { std.sys.IoError } {
+    if path.is_empty() || path == "." { return root.clone() }
+    let check = if path == root || path.starts_with("${root}/") {
+        try { std.text.from_utf8_slice(path[1..path.len()])? } catch {
+            _ => fail std.sys.io_of(std.os.EINVAL, path)
+        }
+    } else {
+        path.clone()
+    }
+    if !pulpcms.content.is_safe_rel_path(check) {
+        fail std.sys.io_of(std.os.EINVAL, path)
+    }
+    if path.starts_with("/") { return path.clone() }
+    if root == "/" { return "/${path}" }
+    if root.ends_with("/") { "${root}${path}" } else { "${root}/${path}" }
+}
+
+/// Filesystem layer confining all relative path operations (including `lstat` via `stat`) to `root`.
+pub layer RepoRootFs(root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        std.sys.Fs.read(map_repo_path(root, path)?)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        std.sys.Fs.read_into(map_repo_path(root, path)?, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sys.Fs.read_text(map_repo_path(root, path)?)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write(map_repo_path(root, path)?, bytes)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.sys.Fs.list(map_repo_path(root, dir)?)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat(map_repo_path(root, path)?)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        std.sys.Fs.exists(map_repo_path(root, path)?)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(map_repo_path(root, path)?)?
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        std.sys.Fs.resolve(map_repo_path(root, path)?)?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        std.sys.Fs.read_link(map_repo_path(root, path)?)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(map_repo_path(root, path)?)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(map_repo_path(root, from)?, map_repo_path(root, to)?)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(map_repo_path(root, path)?, mode)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove_tree(map_repo_path(root, path)?)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open(map_repo_path(root, path)?, how)?
+    }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } {
+        std.sys.Fs.symlink(target, map_repo_path(root, link)?)?
+    }
+    ..
+}

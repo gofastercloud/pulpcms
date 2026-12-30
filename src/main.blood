@@ -7,7 +7,7 @@ pub fn version() -> str {
 
 /// Returns the top-level CLI usage summary.
 pub fn usage() -> str {
-    "pulpcms 0.1.0 — Git-native static CMS\nUsage: pulpcms [--repo <path>] <command> [args]\n\nCommands:\n  init      Scaffold a standalone content repository\n  build     Compile configured site(s) to static HTML/assets\n  serve     Start the local Operator & Approval Web UI\n  mcp       Serve JSON-RPC 2.0 MCP tools over stdio\n  media     Plan media assets (plan --content --assets --design --manifest --provider)\n  release   Approve or reject a staged release record\n  gate      Evaluate a11y, SEO, Lighthouse, and SlopTotal gates\n  run       Run a single-shot specialist check (--specialist <role>)\n  version   Print version information\n  help      Show this help message\n"
+    "pulpcms 0.1.0 — Git-native static CMS\nUsage: pulpcms [--repo <path>] <command> [args]\n\nCommands:\n  init      Scaffold a standalone content repository\n  build     Compile configured site(s) to static HTML/assets\n  serve     Start the local Operator & Approval Web UI\n  mcp       Serve JSON-RPC 2.0 MCP tools over stdio\n  media     Plan media assets (plan --content --assets --design --manifest --provider)\n  release   Approve or reject a staged release record\n  gate      Evaluate a11y, SEO, Lighthouse, and SlopTotal gates\n  run       Run a single-shot specialist rubric check\n  version   Print version information\n  help      Show this help message\n"
 }
 
 priv struct GlobalCli {
@@ -245,9 +245,50 @@ priv fn parse_gate_args(repo: str, args: [str]) -> Result<GateCliOpts, str> {
     .Ok(opts)
 }
 
+priv fn severity_label(sev: pulpcms.gate.Severity) -> str {
+    match sev { .Error => "ERROR", .Warning => "WARNING" }
+}
+
+priv fn category_label(cat: pulpcms.gate.GateCategory) -> str {
+    match cat {
+        .A11y => "a11y",
+        .Seo => "seo",
+        .Hygiene => "hygiene",
+        .Links => "links",
+        .Contrast => "contrast",
+        .Performance => "performance",
+    }
+}
+
+priv fn push_findings_text(mut out: std.text.Builder, findings: [pulpcms.gate.GateFinding]) {
+    for f in findings {
+        out.push_line("[${severity_label(f.severity)}] ${f.rule} ${f.path}: ${f.message}")
+    }
+}
+
+priv fn push_json_findings(mut out: std.bytes.Bytes, findings: [pulpcms.gate.GateFinding], first_in: bool) -> bool {
+    let first = first_in
+    for f in findings {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "severity", severity_label(f.severity), false)
+        pulpcms.media.push_json_field(mut out, "category", category_label(f.category), true)
+        pulpcms.media.push_json_field(mut out, "rule", f.rule, true)
+        pulpcms.media.push_json_field(mut out, "path", f.path, true)
+        pulpcms.media.push_json_field(mut out, "message", f.message, true)
+        out.push_str("}")
+    }
+    first
+}
+
 priv fn format_gate_line(selected: str, sum: pulpcms.gate.SiteGateSummary, as_json: bool) -> str {
     if !as_json {
-        return "gate ${selected}: ${if sum.passed { "PASS" } else { "FAIL" }} (errors=${sum.audit.errors}, warnings=${sum.audit.warnings}, lighthouse=${sum.lighthouse.composite}, slop_peak=${sum.slop.peak_score})\n"
+        let out = std.text.Builder.new()
+        out.push_line("gate ${selected}: ${if sum.passed { "PASS" } else { "FAIL" }} (errors=${sum.audit.errors}, warnings=${sum.audit.warnings}, lighthouse=${sum.lighthouse.composite}, slop_peak=${sum.slop.peak_score})")
+        push_findings_text(mut out, sum.audit.findings)
+        push_findings_text(mut out, sum.lighthouse.findings)
+        return out.finish()
     }
     let out = std.bytes.Bytes.new()
     out.push_str("{")
@@ -258,8 +299,11 @@ priv fn format_gate_line(selected: str, sum: pulpcms.gate.SiteGateSummary, as_js
     pulpcms.media.push_json_u64(mut out, "lighthouse", sum.lighthouse.composite, true)
     pulpcms.media.push_json_u64(mut out, "slop_avg", sum.slop.avg_score, true)
     pulpcms.media.push_json_u64(mut out, "slop_peak", sum.slop.peak_score, true)
-    out.push_str("}\n")
-    try { out.to_str()? } catch { _ => "{\"passed\":false}\n" }
+    out.push_str(",\"findings\":[")
+    let first = push_json_findings(mut out, sum.audit.findings, true)
+    let _ = push_json_findings(mut out, sum.lighthouse.findings, first)
+    out.push_str("]}\n")
+    try { out.to_str()? } catch { _ => "{\"passed\":false,\"findings\":[]}\n" }
 }
 
 priv fn dispatch_gate(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -282,10 +326,11 @@ priv fn dispatch_gate(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.
         e => { std.sys.Stdio.eprintln("pulpcms gate: ${e}"); return 1 }
     }
     let selected = if opts.site_id.is_empty() { manifest.sites[0].id.clone() } else { opts.site_id }
+    let eff_repo = if repo != "." { repo.clone() } else { parent_dir_of(opts.cfg_path) }
     let target_dir = opts.out_override
     if target_dir.is_empty() {
         for site in manifest.sites {
-            if site.id == selected { target_dir = join_repo_path(repo, site.output_dir) }
+            if site.id == selected { target_dir = join_repo_path(eff_repo, site.output_dir) }
         }
     }
     if target_dir.is_empty() {
@@ -296,9 +341,13 @@ priv fn dispatch_gate(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.
         std.sys.Stdio.eprintln("pulpcms gate: unsafe output path '${target_dir}'")
         return 2
     }
-    let sum = pulpcms.gate.evaluate_site_gates(
-        target_dir, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa,
-    )
+    let sum = if target_dir.starts_with("/") {
+        provide { pulpcms.build.RepoRootFs(target_dir) } {
+            pulpcms.gate.evaluate_site_gates(".", manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa)
+        }
+    } else {
+        pulpcms.gate.evaluate_site_gates(target_dir, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa)
+    }
     let line = format_gate_line(selected, sum, opts.as_json)
     let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
     if sum.passed { 0 } else { 1 }
