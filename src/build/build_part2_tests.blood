@@ -264,3 +264,97 @@ test "refuses symlinked or nul-containing per-site headers and redirects overrid
         assert(e_nul_redir == "ok")
     }
 }
+
+fn repeat_a(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0
+    while i < count { out.push_byte(97); i = i + 1 }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+fn make_seo_test_node(slug: str, date: str, body: str) -> pulpcms.content.ContentNode {
+    let fm = pulpcms.content.Frontmatter {
+        format: pulpcms.content.FrontmatterFormat.Yaml,
+        title: "Post ${slug}",
+        slug: slug.clone(),
+        date: date.clone(),
+        status: pulpcms.content.ContentStatus.Published,
+    }
+    pulpcms.content.ContentNode {
+        rel_path: "${slug}.md",
+        frontmatter: fm,
+        body: body.clone(),
+        html: "",
+        refs: Vec.new<pulpcms.content.ContentRef>(),
+    }
+}
+
+test "truncates summary_for_node on UTF-8 boundary and formats RSS pubDate as RFC 822" {
+    let site = pulpcms.config.SiteConfig {
+        id: "demo",
+        title: "Demo",
+        base_url: "https://demo.example",
+        content_dir: "content",
+        output_dir: "dist",
+        assets_dir: "assets",
+        release_mode: pulpcms.config.ReleaseMode.Approval,
+        deploy_target: pulpcms.config.DeployTarget.CloudflarePages,
+        design_override: pulpcms.config.DesignOverride {},
+    }
+    let a159 = repeat_a(159)
+    let a160 = repeat_a(160)
+    let nodes = Vec.new<pulpcms.content.ContentNode>()
+    nodes.push(make_seo_test_node("emdash", "2026-12-30", "${a159}—trailing text beyond limit"))
+    nodes.push(make_seo_test_node("exact", "2026-01-05T09:08:07Z", "${a160}—after"))
+    nodes.push(make_seo_test_node("leap", "2024-02-29T23:59:59+11:00", "Short body"))
+    nodes.push(make_seo_test_node("neg", "2026-07-04T12:30:00-04:00", "Holiday"))
+    nodes.push(make_seo_test_node("naive", "2026-07-04T12:30:00", "Naive"))
+
+    let llms = render_llms_txt(site, nodes)
+    assert(llms.contains("- [Post emdash](https://demo.example/emdash/): ${a159}\n"))
+    assert(!llms.contains("trailing text beyond limit"))
+    assert(llms.contains("- [Post exact](https://demo.example/exact/): ${a160}\n"))
+    assert(!llms.contains("${a160}—"))
+
+    let feed = render_feed_xml(site, nodes, FeedConfig {})
+    assert(feed.contains("<description>${a159}</description>"))
+    assert(!feed.contains("trailing text beyond limit"))
+    assert(feed.contains("<pubDate>Wed, 30 Dec 2026 00:00:00 +0000</pubDate>"))
+    assert(feed.contains("<pubDate>Mon, 05 Jan 2026 09:08:07 +0000</pubDate>"))
+    assert(feed.contains("<pubDate>Thu, 29 Feb 2024 23:59:59 +1100</pubDate>"))
+    assert(feed.contains("<pubDate>Sat, 04 Jul 2026 12:30:00 -0400</pubDate>"))
+    assert(feed.contains("<pubDate>Sat, 04 Jul 2026 12:30:00 +0000</pubDate>"))
+
+    let fallback = Vec.new<pulpcms.content.ContentNode>()
+    fallback.push(make_seo_test_node("raw", "Mon, 05 Jan 2026 00:00:00 GMT", "Raw"))
+    assert(render_feed_xml(site, fallback, FeedConfig {}).contains("<pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>"))
+}
+
+test "escapes CSS url and family strings in render_font_faces_css and hashes stylesheet consistently" {
+    let fonts = Vec.new<FontAsset>()
+    fonts.push(FontAsset {
+        rel_path: "fonts/inter-var.woff2",
+        href: "/fonts/inter-var.woff2",
+        family: "Inter",
+        weight: "100 900",
+        style: "normal",
+    })
+    fonts.push(FontAsset {
+        rel_path: "fonts/evil.woff2",
+        href: "/fonts/a\"b'c\\d(e)f\ng\rh.woff2",
+        family: "Bad\"Font\\Name",
+        weight: "400",
+        style: "normal",
+    })
+    let css = render_font_faces_css(fonts)
+    assert(css.contains("src: url(\"/fonts/inter-var.woff2\") format(\"woff2\");"))
+    assert(css.contains("font-family: \"Bad\\\"Font\\\\Name\";"))
+    assert(css.contains("src: url(\"/fonts/a\\\"b\\'c\\\\d\\(e\\)f\\a g\\d h.woff2\") format(\"woff2\");"))
+
+    let sheet = build_combined_stylesheet(pulpcms.design.TokenSet {}, "body { margin: 0; }", css)
+    assert(sheet.sha256 == sha256_hex(sheet.css))
+    assert(sheet.sha8 == sha8_hex(sheet.css))
+    assert(sheet.sha256.starts_with(sheet.sha8))
+    assert(sheet.rel_path == "assets/pulp.${sheet.sha8}.css")
+    assert(sheet.href == "/${sheet.rel_path}")
+}

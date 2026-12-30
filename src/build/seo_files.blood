@@ -186,9 +186,10 @@ priv fn summary_for_node(node: pulpcms.content.ContentNode) -> str {
     for raw_line in std.text.lines(node.body) {
         let t = std.text.trim(raw_line)
         if !t.is_empty() && !t.starts_with("#") && !t.starts_with("```") {
-            return if t.len() > 160 {
-                try { std.text.from_utf8_slice(t[0..160])? } catch { _ => t }
-            } else { t }
+            if t.len() <= 160 { return t }
+            let end: u64 = 160
+            while end > 0 && (t.byte(end) & 192) == 128 { end = end - 1 }
+            return try { std.text.from_utf8_slice(t[0..end])? } catch { _ => "" }
         }
     }
     node.frontmatter.title.clone()
@@ -260,6 +261,42 @@ pub fn render_llms_full_txt(
     out.finish()
 }
 
+priv fn parse_u2(s: str, off: u64) -> Option<u64> {
+    let a = s.byte(off); let b = s.byte(off + 1)
+    if a < 48 || a > 57 || b < 48 || b > 57 { return .None }
+    .Some(((a - 48) * 10 + (b - 48)).to_u64())
+}
+
+priv fn fmt_u2(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+priv fn iso_to_rfc822(iso: str) -> str {
+    let s = std.text.trim(iso)
+    if s.len() < 10 || s.byte(4) != 45 || s.byte(7) != 45 { return s }
+    let yr = match (parse_u2(s, 0), parse_u2(s, 2)) { (.Some(hi), .Some(lo)) => hi * 100 + lo, _ => return s }
+    let mo = match parse_u2(s, 5) { .Some(v) => v, .None => return s }; let dy = match parse_u2(s, 8) { .Some(v) => v, .None => return s }
+    let leap = (yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0)
+    let dim: u64 = match mo { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if yr < 1 || mo < 1 || mo > 12 || dy < 1 || dy > dim { return s }
+    let hh: u64 = 0; let mm: u64 = 0; let ss: u64 = 0; let tz = "+0000"
+    if s.len() > 10 {
+        if s.len() < 19 || (s.byte(10) != 84 && s.byte(10) != 116) || s.byte(13) != 58 || s.byte(16) != 58 { return s }
+        hh = match parse_u2(s, 11) { .Some(v) => v, .None => return s }; mm = match parse_u2(s, 14) { .Some(v) => v, .None => return s }
+        ss = match parse_u2(s, 17) { .Some(v) => v, .None => return s }
+        if hh > 23 || mm > 59 || ss > 59 { return s }
+        if s.len() == 20 && (s.byte(19) == 90 || s.byte(19) == 122) { tz = "+0000" }
+        else if s.len() == 25 && (s.byte(19) == 43 || s.byte(19) == 45) && s.byte(22) == 58 {
+            let th = match parse_u2(s, 20) { .Some(v) => v, .None => return s }; let tm = match parse_u2(s, 23) { .Some(v) => v, .None => return s }
+            if th > 23 || tm > 59 { return s }
+            tz = "${if s.byte(19) == 43 { "+" } else { "-" }}${fmt_u2(th)}${fmt_u2(tm)}"
+        } else if s.len() != 19 { return s }
+    }
+    let y = if mo < 3 { yr - 1 } else { yr }
+    let t: u64 = match mo { 1 => 0, 2 => 3, 3 => 2, 4 => 5, 5 => 0, 6 => 3, 7 => 5, 8 => 1, 9 => 4, 10 => 6, 11 => 2, _ => 4 }
+    let dname = match (y + y / 4 - y / 100 + y / 400 + t + dy) % 7 { 0 => "Sun", 1 => "Mon", 2 => "Tue", 3 => "Wed", 4 => "Thu", 5 => "Fri", _ => "Sat" }
+    let mname = match mo { 1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr", 5 => "May", 6 => "Jun", 7 => "Jul", 8 => "Aug", 9 => "Sep", 10 => "Oct", 11 => "Nov", _ => "Dec" }
+    "${dname}, ${fmt_u2(dy)} ${mname} ${yr} ${fmt_u2(hh)}:${fmt_u2(mm)}:${fmt_u2(ss)} ${tz}"
+}
+
 /// Renders an RSS 2.0 `feed.xml` containing published pages ordered newest-first.
 pub fn render_feed_xml(
     site: pulpcms.config.SiteConfig,
@@ -294,7 +331,7 @@ pub fn render_feed_xml(
         out.push_line("      <title>${escape_xml(fm.title)}</title>")
         out.push_line("      <link>${escape_xml(url)}</link>")
         out.push_line("      <guid isPermaLink=\"true\">${escape_xml(url)}</guid>")
-        out.push_line("      <pubDate>${escape_xml(fm.date)}</pubDate>")
+        out.push_line("      <pubDate>${escape_xml(iso_to_rfc822(fm.date))}</pubDate>")
         out.push_line("      <description>${escape_xml(summary)}</description>")
         if !fm.author.is_empty() { out.push_line("      <author>${escape_xml(fm.author)}</author>") }
         out.push_line("    </item>")

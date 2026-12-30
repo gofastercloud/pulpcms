@@ -37,13 +37,16 @@ pub fn sha256_hex(data: [u8]) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
 }
 
+priv fn prefix8(hex: str) -> str {
+    if hex.len() >= 8 {
+        return try { std.text.from_utf8_slice(hex[0..8])? } catch { _ => hex.clone() }
+    }
+    hex.clone()
+}
+
 /// Returns the first 8 lowercase hex characters of `sha256_hex(data)`.
 pub fn sha8_hex(data: [u8]) -> str {
-    let full = sha256_hex(data)
-    if full.len() >= 8 {
-        return try { std.text.from_utf8_slice(full[0..8])? } catch { _ => full }
-    }
-    full
+    prefix8(sha256_hex(data))
 }
 
 /// Combines `@font-face` rules, design tokens, built-in layout CSS, and optional `custom_css`
@@ -66,7 +69,7 @@ pub fn build_combined_stylesheet(
     }
     let css = out.finish()
     let sha256 = sha256_hex(css)
-    let sha8 = sha8_hex(css)
+    let sha8 = prefix8(sha256)
     let rel_path = "assets/pulp.${sha8}.css"
     CompiledStylesheet {
         rel_path: rel_path.clone(),

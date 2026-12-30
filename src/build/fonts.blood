@@ -142,14 +142,40 @@ pub fn discover_woff2_fonts(assets: Set<str>) -> Vec<FontAsset> {
     out
 }
 
+priv fn escape_css_string(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 92 || b == 34 || b == 39 || b == 40 || b == 41 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b == 10 {
+            out.push_str("\\a ")
+        } else if b == 13 {
+            out.push_str("\\d ")
+        } else if b == 12 {
+            out.push_str("\\c ")
+        } else if b == 0 {
+            out.push_str("\\fffd ")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
 /// Emits CSS `@font-face` declarations for discovered self-hosted `.woff2` fonts.
 pub fn render_font_faces_css(fonts: [FontAsset]) -> str {
     if fonts.is_empty() { return "" }
     let out = std.text.Builder.new()
     for f in fonts {
+        let family = escape_css_string(f.family)
+        let href = escape_css_string(f.href)
         out.push_line("@font-face {")
-        out.push_line("  font-family: \"${f.family}\";")
-        out.push_line("  src: url(\"${f.href}\") format(\"woff2\");")
+        out.push_line("  font-family: \"${family}\";")
+        out.push_line("  src: url(\"${href}\") format(\"woff2\");")
         out.push_line("  font-weight: ${f.weight};")
         out.push_line("  font-style: ${f.style};")
         out.push_line("  font-display: swap;")
