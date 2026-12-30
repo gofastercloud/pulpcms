@@ -1,0 +1,370 @@
+namespace pulpcms.build
+
+/// Structured fail-closed errors returned during static site compilation.
+@derive(Eq, Show)
+pub enum BuildError {
+    Manifest { message: str },
+    Content { message: str },
+    Design { message: str },
+    UnknownSite { id: str },
+    UnsafePath { path: str },
+    SymlinkRefused { path: str },
+    InvalidConfig { section: str, key: str, value: str, line: u64 },
+    IoError { path: str, message: str },
+}
+
+/// Policy controlling AI crawler directives emitted into `robots.txt`.
+@derive(Copy, Eq, Show)
+pub enum AiCrawlerPolicy { Allow, Disallow, SearchOnly }
+
+/// Custom crawl directive group for a single `User-agent` in `robots.txt`.
+@derive(Eq, Show)
+pub struct RobotsRule {
+    user_agent: str,
+    allow: Vec<str> = Vec.new(),
+    disallow: Vec<str> = Vec.new(),
+}
+
+/// Configuration for `robots.txt` generation with conservative defaults.
+@derive(Eq, Show)
+pub struct RobotsConfig {
+    allow_all: bool = true,
+    disallow_paths: Vec<str> = Vec.new(),
+    extra_rules: Vec<RobotsRule> = Vec.new(),
+    ai_policy: AiCrawlerPolicy = .Disallow,
+    ai_bots: Vec<str> = Vec.new(),
+    include_sitemap: bool = true,
+}
+
+/// Configuration for RFC 9116 `.well-known/security.txt`.
+@derive(Eq, Show)
+pub struct SecurityTxtConfig {
+    contact: str = "",
+    expires: str = "2027-12-31T23:59:59Z",
+    policy: str = "",
+    canonical: str = "",
+    preferred_languages: str = "en",
+    encryption: str = "",
+    acknowledgments: str = "",
+}
+
+/// Configuration for Cloudflare Workers/Pages `_headers`.
+@derive(Eq, Show)
+pub struct HeadersConfig {
+    csp: str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests",
+    hsts: str = "max-age=31536000; includeSubDomains; preload",
+    x_content_type_options: str = "nosniff",
+    referrer_policy: str = "strict-origin-when-cross-origin",
+    permissions_policy: str = "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+    x_frame_options: str = "DENY",
+    asset_cache_control: str = "public, max-age=31536000, immutable",
+    extra_headers: Vec<(str, str)> = Vec.new(),
+}
+
+/// Configuration for `manifest.webmanifest`.
+@derive(Eq, Show)
+pub struct WebManifestConfig {
+    name: str = "",
+    short_name: str = "",
+    description: str = "",
+    start_url: str = "/",
+    display: str = "standalone",
+    theme_colour: str = "",
+    background_colour: str = "",
+    icon_192: str = "",
+    icon_512: str = "",
+}
+
+/// Configuration for RSS 2.0 `feed.xml`.
+@derive(Eq, Show)
+pub struct FeedConfig {
+    title: str = "",
+    description: str = "",
+    language: str = "en-AU",
+    max_items: u64 = 50,
+}
+
+/// Combined web-hygiene and AI-discovery configuration driven by `pulp.toml`.
+@derive(Eq, Show)
+pub struct HygieneConfig {
+    robots: RobotsConfig = RobotsConfig {},
+    security: SecurityTxtConfig = SecurityTxtConfig {},
+    headers: HeadersConfig = HeadersConfig {},
+    manifest: WebManifestConfig = WebManifestConfig {},
+    feed: FeedConfig = FeedConfig {},
+}
+
+/// Returns the default list of AI training crawler user agents.
+pub fn default_ai_bots() -> Vec<str> {
+    let bots = Vec.new<str>()
+    bots.push("GPTBot")
+    bots.push("ClaudeBot")
+    bots.push("CCBot")
+    bots.push("Google-Extended")
+    bots.push("Bytespider")
+    bots.push("Applebot-Extended")
+    bots
+}
+
+/// Returns the default list of AI search/retrieval crawler user agents.
+pub fn default_search_ai_bots() -> Vec<str> {
+    let bots = Vec.new<str>()
+    bots.push("OAI-SearchBot")
+    bots.push("Claude-SearchBot")
+    bots.push("PerplexityBot")
+    bots
+}
+
+/// Returns true if `value` contains CR, LF, or NUL bytes (header/line injection hazard).
+pub fn has_crlf_or_nul(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 13 || b == 10 || b == 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Rejects CR, LF, or NUL bytes in generated header or directive values.
+pub fn require_single_line(section: str, key: str, value: str, line: u64) fails { BuildError } {
+    if has_crlf_or_nul(value) {
+        fail .InvalidConfig { section: section.clone(), key: key.clone(), value: value.clone(), line }
+    }
+}
+
+/// Extracts the authority host from an `http://` or `https://` base URL.
+pub fn extract_host(base_url: str) -> str {
+    let rest = if base_url.starts_with("https://") {
+        try { std.text.from_utf8_slice(base_url[8..base_url.len()])? } catch { _ => "" }
+    } else if base_url.starts_with("http://") {
+        try { std.text.from_utf8_slice(base_url[7..base_url.len()])? } catch { _ => "" }
+    } else {
+        base_url.clone()
+    }
+    let end = std.text.find_byte_in(rest, 0, rest.len(), 47)
+    let end_q = std.text.find_byte_in(rest, 0, end, 63)
+    let end_h = std.text.find_byte_in(rest, 0, end_q, 35)
+    let host_port = try { std.text.from_utf8_slice(rest[0..end_h])? } catch { _ => "example.invalid" }
+    let colon = std.text.find_byte_in(host_port, 0, host_port.len(), 58)
+    let host = try { std.text.from_utf8_slice(host_port[0..colon])? } catch { _ => "example.invalid" }
+    if host.is_empty() { "example.invalid" } else { host }
+}
+
+priv fn push_sec_field(mut out: std.text.Builder, key: str, value: str) fails { BuildError } {
+    if value.is_empty() { return () }
+    require_single_line("security", key, value, 0)?
+    out.push_line("${key}: ${value}")
+}
+
+/// Renders an RFC 9116 compliant `.well-known/security.txt` document.
+pub fn render_security_txt(
+    site: pulpcms.config.SiteConfig,
+    cfg: SecurityTxtConfig,
+) -> str fails { BuildError } {
+    let base = normalise_base_url(site.base_url)
+    let host = extract_host(base)
+    let contact = if cfg.contact.is_empty() { "mailto:security@${host}" } else { cfg.contact.clone() }
+    let expires = if cfg.expires.is_empty() { "2027-12-31T23:59:59Z" } else { cfg.expires.clone() }
+    let canonical = if cfg.canonical.is_empty() { "${base}/.well-known/security.txt" } else { cfg.canonical.clone() }
+
+    let out = std.text.Builder.new()
+    out.push_line("# RFC 9116 security disclosure policy for ${site.title}")
+    push_sec_field(mut out, "Contact", contact)?
+    push_sec_field(mut out, "Expires", expires)?
+    push_sec_field(mut out, "Preferred-Languages", cfg.preferred_languages)?
+    push_sec_field(mut out, "Canonical", canonical)?
+    push_sec_field(mut out, "Policy", cfg.policy)?
+    push_sec_field(mut out, "Encryption", cfg.encryption)?
+    push_sec_field(mut out, "Acknowledgments", cfg.acknowledgments)?
+    out.finish()
+}
+
+priv fn push_header(mut out: std.text.Builder, name: str, value: str) fails { BuildError } {
+    if value.is_empty() { return () }
+    require_single_line("headers", name, value, 0)?
+    out.push_line("  ${name}: ${value}")
+}
+
+/// Renders a Cloudflare Workers/Pages `_headers` file with strict security headers.
+pub fn render_headers(cfg: HeadersConfig) -> str fails { BuildError } {
+    let out = std.text.Builder.new()
+    out.push_line("/*")
+    push_header(mut out, "Content-Security-Policy", cfg.csp)?
+    push_header(mut out, "Strict-Transport-Security", cfg.hsts)?
+    push_header(mut out, "X-Content-Type-Options", cfg.x_content_type_options)?
+    push_header(mut out, "Referrer-Policy", cfg.referrer_policy)?
+    push_header(mut out, "Permissions-Policy", cfg.permissions_policy)?
+    push_header(mut out, "X-Frame-Options", cfg.x_frame_options)?
+    for pair in cfg.extra_headers {
+        let (k, v) = pair
+        require_single_line("headers", k, k, 0)?
+        push_header(mut out, k, v)?
+    }
+    if !cfg.asset_cache_control.is_empty() {
+        out.push_line("")
+        out.push_line("/assets/*")
+        push_header(mut out, "Cache-Control", cfg.asset_cache_control)?
+    }
+    out.finish()
+}
+
+priv fn json_esc(value: str) -> str {
+    pulpcms.design.escape_json_ld(value)
+}
+
+/// Renders a `manifest.webmanifest` JSON document derived from site metadata and design tokens.
+pub fn render_webmanifest(
+    site: pulpcms.config.SiteConfig,
+    tokens: pulpcms.design.TokenSet,
+    cfg: WebManifestConfig,
+) -> str {
+    let name = if cfg.name.is_empty() { site.title.clone() } else { cfg.name.clone() }
+    let short_name = if cfg.short_name.is_empty() { name.clone() } else { cfg.short_name.clone() }
+    let desc = if cfg.description.is_empty() { site.title.clone() } else { cfg.description.clone() }
+    let start_url = if cfg.start_url.is_empty() { "/" } else { cfg.start_url.clone() }
+    let display = if cfg.display.is_empty() { "standalone" } else { cfg.display.clone() }
+    let theme_col = if cfg.theme_colour.is_empty() { tokens.colours.accent.clone() } else { cfg.theme_colour.clone() }
+    let bg_col = if cfg.background_colour.is_empty() { tokens.colours.bg.clone() } else { cfg.background_colour.clone() }
+
+    let out = std.text.Builder.new()
+    out.push_line("{")
+    out.push_line("  \"name\": \"${json_esc(name)}\",")
+    out.push_line("  \"short_name\": \"${json_esc(short_name)}\",")
+    out.push_line("  \"description\": \"${json_esc(desc)}\",")
+    out.push_line("  \"start_url\": \"${json_esc(start_url)}\",")
+    out.push_line("  \"display\": \"${json_esc(display)}\",")
+    out.push_line("  \"theme_color\": \"${json_esc(theme_col)}\",")
+    out.push_line("  \"background_color\": \"${json_esc(bg_col)}\",")
+    out.push_str("  \"icons\": [")
+    let has_icon = false
+    if !cfg.icon_192.is_empty() {
+        out.push_str("\n    {\"src\": \"${json_esc(cfg.icon_192)}\", \"sizes\": \"192x192\", \"type\": \"image/png\"}")
+        has_icon = true
+    }
+    if !cfg.icon_512.is_empty() {
+        if has_icon { out.push_str(",") }
+        out.push_str("\n    {\"src\": \"${json_esc(cfg.icon_512)}\", \"sizes\": \"512x512\", \"type\": \"image/png\"}")
+        has_icon = true
+    }
+    if has_icon { out.push_str("\n  ") }
+    out.push_line("]")
+    out.push_line("}")
+    out.finish()
+}
+
+/// Renders a semantic, zero-JS `404.html` page styled with the site's resolved design tokens.
+pub fn render_404_page(
+    site: pulpcms.config.SiteConfig,
+    tokens: pulpcms.design.TokenSet,
+    lang: str,
+) -> str {
+    let eff_lang = if lang.is_empty() { "en-AU" } else { lang.clone() }
+    let esc_title = pulpcms.content.escape_html(site.title)
+    let body = "<section class=\"pulp-error\">\n  <h1>404 — Page not found</h1>\n  <p>The page you requested on ${esc_title} could not be found.</p>\n  <p><a href=\"/\">Return to the home page</a></p>\n</section>\n"
+    let page_title = "404 — Not Found | ${site.title}"
+    pulpcms.design.render_page_shell(page_title, eff_lang, tokens, body, "")
+}
+
+priv fn parse_bool_val(section: str, key: str, val: str, line: u64) -> bool fails { BuildError } {
+    match std.text.trim(val) {
+        "true" => true,
+        "false" => false,
+        _ => fail .InvalidConfig { section: section.clone(), key: key.clone(), value: val.clone(), line },
+    }
+}
+
+priv fn parse_ai_policy(val: str, line: u64) -> AiCrawlerPolicy fails { BuildError } {
+    match std.text.ascii_lower_str(val) {
+        "allow" => .Allow,
+        "disallow" | "block" => .Disallow,
+        "search_only" | "search-only" | "search" => .SearchOnly,
+        _ => fail .InvalidConfig { section: "robots", key: "ai_policy", value: val.clone(), line },
+    }
+}
+
+priv fn parse_csv(val: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in std.text.split(val, ",") {
+        let t = std.text.trim(item)
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn apply_robots_kv(mut cfg: RobotsConfig, key: str, val: str, line: u64) fails { BuildError } {
+    require_single_line("robots", key, val, line)?
+    if key == "allow_all" { cfg.allow_all = parse_bool_val("robots", key, val, line)? }
+    else if key == "include_sitemap" { cfg.include_sitemap = parse_bool_val("robots", key, val, line)? }
+    else if key == "disallow_paths" { cfg.disallow_paths = parse_csv(val) }
+    else if key == "ai_policy" { cfg.ai_policy = parse_ai_policy(val, line)? }
+    else if key == "ai_bots" { cfg.ai_bots = parse_csv(val) }
+    else { fail .InvalidConfig { section: "robots", key: key.clone(), value: val.clone(), line } }
+}
+
+priv fn apply_security_kv(mut cfg: SecurityTxtConfig, key: str, move val: str, line: u64) fails { BuildError } {
+    require_single_line("security", key, val, line)?
+    if key == "contact" { cfg.contact = val }
+    else if key == "expires" { cfg.expires = val }
+    else if key == "policy" { cfg.policy = val }
+    else if key == "canonical" { cfg.canonical = val }
+    else if key == "preferred_languages" { cfg.preferred_languages = val }
+    else if key == "encryption" { cfg.encryption = val }
+    else if key == "acknowledgments" { cfg.acknowledgments = val }
+    else { fail .InvalidConfig { section: "security", key: key.clone(), value: val, line } }
+}
+
+priv fn apply_headers_kv(mut cfg: HeadersConfig, key: str, move val: str, line: u64) fails { BuildError } {
+    require_single_line("headers", key, val, line)?
+    if key == "csp" { cfg.csp = val }
+    else if key == "hsts" { cfg.hsts = val }
+    else if key == "x_content_type_options" { cfg.x_content_type_options = val }
+    else if key == "referrer_policy" { cfg.referrer_policy = val }
+    else if key == "permissions_policy" { cfg.permissions_policy = val }
+    else if key == "x_frame_options" { cfg.x_frame_options = val }
+    else if key == "asset_cache_control" { cfg.asset_cache_control = val }
+    else { fail .InvalidConfig { section: "headers", key: key.clone(), value: val, line } }
+}
+
+priv fn apply_manifest_kv(mut cfg: WebManifestConfig, key: str, move val: str, line: u64) fails { BuildError } {
+    if key == "name" { cfg.name = val }
+    else if key == "short_name" { cfg.short_name = val }
+    else if key == "description" { cfg.description = val }
+    else if key == "start_url" { cfg.start_url = val }
+    else if key == "display" { cfg.display = val }
+    else if key == "theme_colour" || key == "theme_color" { cfg.theme_colour = val }
+    else if key == "background_colour" || key == "background_color" { cfg.background_colour = val }
+    else if key == "icon_192" { cfg.icon_192 = val }
+    else if key == "icon_512" { cfg.icon_512 = val }
+    else { fail .InvalidConfig { section: "manifest", key: key.clone(), value: val, line } }
+}
+
+priv fn apply_feed_kv(mut cfg: FeedConfig, key: str, val: str, line: u64) fails { BuildError } {
+    if key == "title" { cfg.title = val.clone() }
+    else if key == "description" { cfg.description = val.clone() }
+    else if key == "language" { cfg.language = val.clone() }
+    else if key == "max_items" {
+        let n = try { std.num.parse_u64(val)? } catch {
+            _ => fail .InvalidConfig { section: "feed", key: key.clone(), value: val.clone(), line }
+        }
+        if n == 0 || n > 500 {
+            fail .InvalidConfig { section: "feed", key: key.clone(), value: val.clone(), line }
+        }
+        cfg.max_items = n
+    } else { fail .InvalidConfig { section: "feed", key: key.clone(), value: val.clone(), line } }
+}
+
+/// Returns true when `section` is one of the recognised web-hygiene TOML sections.
+pub fn is_hygiene_section(section: str) -> bool {
+    section == "robots" || section == "security" || section == "headers" || section == "manifest" || section == "feed"
+}
+
+/// Applies a validated key/value pair into a `HygieneConfig` section; fails closed on unknown keys.
+pub fn apply_hygiene_kv(mut cfg: HygieneConfig, section: str, key: str, move val: str, line: u64) fails { BuildError } {
+    if section == "robots" { apply_robots_kv(mut cfg.robots, key, val, line)? }
+    else if section == "security" { apply_security_kv(mut cfg.security, key, move val, line)? }
+    else if section == "headers" { apply_headers_kv(mut cfg.headers, key, move val, line)? }
+    else if section == "manifest" { apply_manifest_kv(mut cfg.manifest, key, move val, line)? }
+    else if section == "feed" { apply_feed_kv(mut cfg.feed, key, val, line)? }
+    else { fail .InvalidConfig { section: section.clone(), key: key.clone(), value: val, line } }
+}

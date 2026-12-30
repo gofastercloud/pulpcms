@@ -1,0 +1,334 @@
+namespace pulpcms.build
+
+fn sample_site() -> pulpcms.config.SiteConfig {
+    pulpcms.config.SiteConfig {
+        id: "main",
+        title: "Border Squirrel",
+        base_url: "https://bordersquirrel.example/",
+        content_dir: "content",
+        output_dir: "dist",
+        assets_dir: "assets",
+        release_mode: pulpcms.config.ReleaseMode.Approval,
+        deploy_target: pulpcms.config.DeployTarget.CloudflarePages,
+        design_override: pulpcms.config.DesignOverride {},
+    }
+}
+
+test "compiles full static site and emits complete web-hygiene and AI-discovery suite" {
+    let manifest_raw = r#"
+[workspace]
+name = "bordersquirrel-web"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+
+[design]
+palette = "indigo"
+font_body = "Inter, sans-serif"
+
+[sites.main]
+title = "Border Squirrel"
+base_url = "https://bordersquirrel.example"
+deploy_target = "cloudflare_pages"
+"#
+    let home_md = r#"---
+title: Welcome Home
+slug: index
+date: 2026-12-20
+status: published
+description: Fast static publishing in Blood.
+author: Alice Example
+og_image: hero.png
+locale: en-AU
+---
+# Hello
+
+Read the [guide](guide.md) and view ![Hero](hero.png).
+"#
+    let guide_md = r#"---
+title: Getting Started Guide
+slug: docs/guide
+date: 2026-12-28
+status: published
+description: Step-by-step static compiler walkthrough.
+tags: [blood, static]
+---
+# Guide
+
+Build your site cleanly.
+"#
+    let draft_md = r#"---
+title: Secret Draft
+slug: secret-draft
+date: 2026-12-30
+status: draft
+description: Must never be emitted.
+---
+Internal notes.
+"#
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("content/index.md", home_md)?
+        std.sys.write_text("content/guide.md", guide_md)?
+        std.sys.write_text("content/draft.md", draft_md)?
+        std.sys.write_text("assets/hero.png", "PNGDATA")?
+
+        let report = compile_site(manifest, "main", HygieneConfig {})?
+        assert(report.site_id == "main")
+        assert(report.output_dir == "dist")
+        assert(report.pages_written == 2)
+        assert(report.assets_copied == 1)
+        assert(report.hygiene_files_written == 9)
+
+        let index_html = std.sys.Fs.read_text("dist/index.html")?
+        assert(index_html.contains("<!doctype html>"))
+        assert(index_html.contains("<html lang=\"en-AU\">"))
+        assert(index_html.contains("<link rel=\"canonical\" href=\"https://bordersquirrel.example/\" />"))
+        assert(index_html.contains("<meta property=\"og:type\" content=\"website\" />"))
+        assert(index_html.contains("<meta property=\"og:title\" content=\"Welcome Home\" />"))
+        assert(index_html.contains("<meta property=\"og:image\" content=\"https://bordersquirrel.example/hero.png\" />"))
+        assert(index_html.contains("<meta property=\"og:locale\" content=\"en-AU\" />"))
+        assert(index_html.contains("<meta name=\"twitter:card\" content=\"summary_large_image\" />"))
+        assert(index_html.contains("<script type=\"application/ld+json\">"))
+        assert(index_html.contains("<link rel=\"manifest\" href=\"/manifest.webmanifest\" />"))
+        assert(index_html.contains("<link rel=\"alternate\" type=\"application/rss+xml\""))
+        assert(!index_html.contains("<script src="))
+
+        let guide_html = std.sys.Fs.read_text("dist/docs/guide/index.html")?
+        assert(guide_html.contains("<link rel=\"canonical\" href=\"https://bordersquirrel.example/docs/guide/\" />"))
+        assert(guide_html.contains("<meta property=\"og:type\" content=\"article\" />"))
+        assert(guide_html.contains("<meta name=\"twitter:card\" content=\"summary\" />"))
+
+        let draft_exists = try { let _ = std.sys.Fs.read_text("dist/secret-draft/index.html")?; true } catch { _ => false }
+        assert(!draft_exists)
+        assert(std.sys.Fs.read_text("dist/hero.png")? == "PNGDATA")
+
+        let robots = std.sys.Fs.read_text("dist/robots.txt")?
+        assert(robots.contains("User-agent: *\nAllow: /"))
+        assert(robots.contains("User-agent: GPTBot\nDisallow: /"))
+        assert(robots.contains("User-agent: ClaudeBot\nDisallow: /"))
+        assert(robots.contains("Sitemap: https://bordersquirrel.example/sitemap.xml"))
+
+        let sitemap = std.sys.Fs.read_text("dist/sitemap.xml")?
+        assert(sitemap.contains("<loc>https://bordersquirrel.example/</loc>"))
+        assert(sitemap.contains("<lastmod>2026-12-20</lastmod>"))
+        assert(sitemap.contains("<priority>1.0</priority>"))
+        assert(sitemap.contains("<loc>https://bordersquirrel.example/docs/guide/</loc>"))
+        assert(sitemap.contains("<priority>0.6</priority>"))
+        assert(!sitemap.contains("secret-draft"))
+
+        let llms = std.sys.Fs.read_text("dist/llms.txt")?
+        assert(llms.contains("# Border Squirrel"))
+        assert(llms.contains("- [Welcome Home](https://bordersquirrel.example/): Fast static publishing in Blood."))
+        assert(llms.contains("llms-full.txt"))
+        assert(!llms.contains("Secret Draft"))
+
+        let llms_full = std.sys.Fs.read_text("dist/llms-full.txt")?
+        assert(llms_full.contains("## Getting Started Guide"))
+        assert(llms_full.contains("- Tags: blood, static"))
+        assert(llms_full.contains("Build your site cleanly."))
+        assert(!llms_full.contains("Internal notes."))
+
+        let sec = std.sys.Fs.read_text("dist/.well-known/security.txt")?
+        assert(sec.contains("Contact: mailto:security@bordersquirrel.example"))
+        assert(sec.contains("Expires: 2027-12-31T23:59:59Z"))
+        assert(sec.contains("Canonical: https://bordersquirrel.example/.well-known/security.txt"))
+
+        let headers = std.sys.Fs.read_text("dist/_headers")?
+        assert(headers.contains("Content-Security-Policy: default-src 'self'"))
+        assert(headers.contains("Strict-Transport-Security: max-age=31536000; includeSubDomains; preload"))
+        assert(headers.contains("X-Content-Type-Options: nosniff"))
+        assert(headers.contains("Referrer-Policy: strict-origin-when-cross-origin"))
+        assert(headers.contains("Permissions-Policy: camera=(), microphone=(), geolocation=()"))
+        assert(headers.contains("X-Frame-Options: DENY"))
+
+        let feed = std.sys.Fs.read_text("dist/feed.xml")?
+        assert(feed.contains("<rss version=\"2.0\""))
+        let pos_guide = try { std.text.find_from(feed, "Getting Started Guide", 0)? } catch { _ => 99999 }
+        let pos_home = try { std.text.find_from(feed, "Welcome Home", 0)? } catch { _ => 0 }
+        assert(pos_guide < pos_home)
+        assert(!feed.contains("Secret Draft"))
+
+        let wm = std.sys.Fs.read_text("dist/manifest.webmanifest")?
+        assert(wm.contains("\"name\": \"Border Squirrel\""))
+        assert(wm.contains("\"theme_color\": \"#4338ca\""))
+        assert(wm.contains("\"start_url\": \"/\""))
+
+        let not_found = std.sys.Fs.read_text("dist/404.html")?
+        assert(not_found.contains("404 — Page not found"))
+        assert(not_found.contains("Border Squirrel"))
+    }
+}
+
+test "supports AI crawler policy modes and custom robots rules" {
+    let site = sample_site()
+    let extra = Vec.new<RobotsRule>()
+    let dis = Vec.new<str>()
+    dis.push("/private/")
+    extra.push(RobotsRule { user_agent: "CustomBot", disallow: dis })
+
+    let cfg_search = RobotsConfig { ai_policy: .SearchOnly, extra_rules: extra }
+    let txt_search = render_robots_txt(site, cfg_search)?
+    assert(txt_search.contains("User-agent: OAI-SearchBot\nAllow: /"))
+    assert(txt_search.contains("User-agent: PerplexityBot\nAllow: /"))
+    assert(txt_search.contains("User-agent: GPTBot\nDisallow: /"))
+    assert(txt_search.contains("User-agent: CustomBot\nDisallow: /private/"))
+
+    let cfg_allow = RobotsConfig { ai_policy: .Allow, include_sitemap: false }
+    let txt_allow = render_robots_txt(site, cfg_allow)?
+    assert(txt_allow.contains("User-agent: GPTBot\nAllow: /"))
+    assert(!txt_allow.contains("Sitemap:"))
+
+    let cfg_block = RobotsConfig { allow_all: false, ai_policy: .Disallow }
+    let txt_block = render_robots_txt(site, cfg_block)?
+    assert(txt_block.contains("User-agent: *\nDisallow: /"))
+}
+
+test "prevents JSON-LD script breakout and escapes HTML attributes and XML" {
+    let site = sample_site()
+    let evil_title = "News </script><script>alert(1)</script> & \"Quotes\" 'More'"
+    let evil_desc = "Line1\nLine2 <!-- </SCRIPT> --> \u{2028}end"
+    let fm = pulpcms.content.Frontmatter {
+        format: pulpcms.content.FrontmatterFormat.Yaml,
+        title: evil_title,
+        slug: "security-note",
+        date: "2026-12-30",
+        status: .Published,
+        description: evil_desc,
+        author: "Bob <admin>",
+    }
+    let json_ld = render_page_json_ld(site, fm, "")
+    assert(!json_ld.contains("</script>"))
+    assert(!json_ld.contains("</SCRIPT>"))
+    assert(!json_ld.contains("<script>"))
+    assert(!json_ld.contains("<!--"))
+    assert(json_ld.contains("\\u003c/script\\u003e"))
+    assert(json_ld.contains("\\u003c/SCRIPT\\u003e"))
+    assert(json_ld.contains("\\u0026"))
+    assert(json_ld.contains("\\u2028"))
+
+    let head = render_seo_head(site, fm, "")
+    assert(!head.contains("alert(1)</script>"))
+    assert(head.contains("&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;"))
+    assert(head.contains("&quot;Quotes&quot;"))
+    assert(head.contains("&#39;More&#39;"))
+
+    assert(escape_xml("<a&b\"c'd>") == "&lt;a&amp;b&quot;c&#39;d&gt;")
+}
+
+test "extracts hygiene sections from pulp.toml and emits GitHub Pages .nojekyll" {
+    let raw = r#"
+[sites.docs]
+title = "Docs & API"
+base_url = "https://docs.bordersquirrel.example"
+content_dir = "docs_content"
+output_dir = "docs_dist"
+assets_dir = "docs_assets"
+deploy_target = "github_pages"
+
+[robots]
+ai_policy = "search_only"
+disallow_paths = /admin/, /drafts/
+
+[security]
+contact = "mailto:sec@bordersquirrel.example"
+expires = "2028-01-01T00:00:00Z"
+policy = "https://docs.bordersquirrel.example/security"
+
+[headers]
+x_frame_options = "SAMEORIGIN"
+
+[manifest]
+short_name = "BS Docs"
+icon_192 = "/icon-192.png"
+
+[feed]
+title = "Docs Changelog"
+language = "en-AU"
+max_items = 10
+"#
+    let doc = "---\ntitle: Overview\nslug: index\ndate: 2026-12-25\nstatus: published\ndescription: API docs.\n---\n# API\n"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("docs_content")?
+        std.sys.write_text("pulp.toml", raw)?
+        std.sys.write_text("docs_content/index.md", doc)?
+
+        let reports = run_build_from_file("pulp.toml", "")?
+        assert(reports.len() == 1)
+        assert(reports[0].site_id == "docs")
+        assert(reports[0].hygiene_files_written == 10)
+
+        let robots = std.sys.Fs.read_text("docs_dist/robots.txt")?
+        assert(robots.contains("Disallow: /admin/"))
+        assert(robots.contains("Disallow: /drafts/"))
+        assert(robots.contains("User-agent: OAI-SearchBot\nAllow: /"))
+
+        let sec = std.sys.Fs.read_text("docs_dist/.well-known/security.txt")?
+        assert(sec.contains("Contact: mailto:sec@bordersquirrel.example"))
+        assert(sec.contains("Policy: https://docs.bordersquirrel.example/security"))
+
+        let headers = std.sys.Fs.read_text("docs_dist/_headers")?
+        assert(headers.contains("X-Frame-Options: SAMEORIGIN"))
+
+        let wm = std.sys.Fs.read_text("docs_dist/manifest.webmanifest")?
+        assert(wm.contains("\"short_name\": \"BS Docs\""))
+        assert(wm.contains("/icon-192.png"))
+
+        let feed = std.sys.Fs.read_text("docs_dist/feed.xml")?
+        assert(feed.contains("<title>Docs Changelog</title>"))
+
+        let nojekyll = std.sys.Fs.read_text("docs_dist/.nojekyll")?
+        assert(nojekyll.is_empty())
+    }
+}
+
+test "fails closed on CRLF header injection unknown hygiene keys symlinks and traversal" {
+    let site = sample_site()
+    let bad_headers = HeadersConfig { x_frame_options: "DENY\r\nX-Evil: injected" }
+    let e_hdr = try { let _ = render_headers(bad_headers)?; "" } catch { e => {
+        assert(e is BuildError.InvalidConfig { section: "headers", key: "X-Frame-Options", .. })
+        "ok"
+    }}
+    assert(e_hdr == "ok")
+
+    let bad_sec = SecurityTxtConfig { contact: "mailto:a@b\nInjected: bad" }
+    let e_sec = try { let _ = render_security_txt(site, bad_sec)?; "" } catch { e => {
+        assert(e is BuildError.InvalidConfig { section: "security", key: "Contact", .. })
+        "ok"
+    }}
+    assert(e_sec == "ok")
+
+    let e_key = try {
+        let _ = extract_hygiene_config("[robots]\nunknown_flag = true\n")?
+        "bad"
+    } catch { e => {
+        assert(e is BuildError.InvalidConfig { section: "robots", key: "unknown_flag", .. })
+        "ok"
+    }}
+    assert(e_key == "ok")
+
+    let m = pulpcms.config.parse_manifest("[sites.main]\ntitle = \"S\"\nbase_url = \"https://s.example\"\n")?
+    provide { std.sys.MemFs } {
+        let e_unk = try { let _ = compile_site(m, "missing", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e == BuildError.UnknownSite { id: "missing" })
+            "ok"
+        }}
+        assert(e_unk == "ok")
+
+        std.sys.Fs.make_dir_all("real_out")?
+        std.sys.Fs.symlink("real_out", "dist")?
+        let e_sym = try { let _ = compile_site(m, "main", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.SymlinkRefused { path: "dist" })
+            "ok"
+        }}
+        assert(e_sym == "ok")
+
+        let e_trav = try { let _ = run_build_from_file("../pulp.toml", "")?; "bad" } catch { e => {
+            assert(e is BuildError.UnsafePath { path: "../pulp.toml" })
+            "ok"
+        }}
+        assert(e_trav == "ok")
+    }
+}
