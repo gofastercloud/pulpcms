@@ -486,3 +486,119 @@ test "structural helpers verify light theme, woff2, skip-link, eyebrow, cta, hub
     let us_hits = find_us_spellings("<p style=\"color: red\">We optimize color and analyze data.</p><code>optimize_color</code>")
     assert(us_hits.len() == 3)
 }
+
+fn filler_260_words() -> str {
+    let chunk = "Static pages render fast and remain predictable across deployments with strict security headers and accessible typography. "
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < 18 { b.push_str(chunk); i = i + 1 }
+    b.finish()
+}
+
+fn make_ws_landing(title: str, extra: str, include_btn: bool) -> str {
+    let btn = if include_btn { "<div class=\"pulp-cta-row\"><a class=\"pulp-btn pulp-btn-primary\" href=\"/guide/\">Get started</a></div>" } else { "" }
+    "<!doctype html><html lang=\"en-AU\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>${title}</title></head><body><main id=\"main-content\"><h1>${title}</h1><p>${filler_260_words()}</p>${btn}${extra}</main></body></html>"
+}
+
+test "workspace cross-site gate enforces hub links, cross-site fragments, unique hub_hero, and landing floor" {
+    let hub_ok = WorkspaceSiteDoc {
+        id: "hub",
+        base_url: "https://example.org",
+        pages: [
+            ("index.html", make_ws_landing("Hub", "<a href=\"https://docs.example.org/\">Docs</a><a href=\"https://blog.example.org/#intro\">Blog</a><img src=\"/assets/hub_hero.jpg\" alt=\"Studio\" width=\"1200\" height=\"675\">", true)),
+        ],
+    }
+    let docs_ok = WorkspaceSiteDoc {
+        id: "docs",
+        base_url: "https://docs.example.org",
+        pages: [
+            ("index.html", make_ws_landing("Docs", "<a href=\"https://blog.example.org/post/#details\">Post details</a>", true)),
+        ],
+    }
+    let blog_ok = WorkspaceSiteDoc {
+        id: "blog",
+        base_url: "https://blog.example.org",
+        pages: [
+            ("index.html", make_ws_landing("Blog", "<section id=\"intro\"><h2>Intro</h2></section>", true)),
+            ("post/index.html", "<!doctype html><html lang=\"en-AU\"><head><title>Post</title></head><body><main><h1 id=\"details\">Details</h1></main></body></html>"),
+        ],
+    }
+    let ok_rep = audit_workspace_docs([hub_ok, docs_ok, blog_ok], "hub")
+    assert(ok_rep.passed)
+    assert(ok_rep.errors == 0)
+
+    let hub_bad = WorkspaceSiteDoc {
+        id: "hub",
+        base_url: "https://example.org",
+        pages: [
+            ("index.html", make_ws_landing("Hub", "<a href=\"https://docs.example.org/\">Docs</a><img src=\"/hub_hero.jpg\" alt=\"Hero\" width=\"800\" height=\"600\">", true)),
+        ],
+    }
+    let docs_bad = WorkspaceSiteDoc {
+        id: "docs",
+        base_url: "https://docs.example.org",
+        pages: [
+            ("index.html", make_ws_landing("Docs", "<a href=\"https://blog.example.org/post/#ghost\">BadFrag</a><a href=\"https://blog.example.org/missing/#sec\">BadPage</a><img src=\"/img/hub_hero.jpg\" alt=\"Dup\" width=\"800\" height=\"600\">", true)),
+        ],
+    }
+    let blog_bad = WorkspaceSiteDoc {
+        id: "blog",
+        base_url: "https://blog.example.org",
+        pages: [
+            ("index.html", "<!doctype html><html lang=\"en-AU\"><head><title>Blog</title></head><body><main><h1>Short</h1><p>Too short.</p></main></body></html>"),
+            ("post/index.html", "<!doctype html><html lang=\"en-AU\"><head><title>Post</title></head><body><main><h1 id=\"real\">Real</h1></main></body></html>"),
+        ],
+    }
+    let bad_rep = audit_workspace_docs([hub_bad, docs_bad, blog_bad], "hub")
+    assert(!bad_rep.passed)
+    assert(has_rule(bad_rep.findings, "hub-missing-site-link"))
+    assert(has_rule(bad_rep.findings, "cross-site-broken-fragment"))
+    assert(has_rule(bad_rep.findings, "cross-site-broken-link"))
+    assert(has_rule(bad_rep.findings, "hub-hero-reuse"))
+    assert(has_rule(bad_rep.findings, "landing-min-words"))
+    assert(has_rule(bad_rep.findings, "landing-missing-pulp-btn"))
+
+    // Single-site hub_hero reuse check wired into lighthouse_budget_part2.blood.
+    let single_reuse = Vec.new<GateFinding>()
+    audit_single_site_hero_reuse([
+        ("index.html", "<img src=\"/hub_hero.jpg\" alt=\"A\" width=\"10\" height=\"10\">"),
+        ("about/index.html", "<img src=\"/hub_hero.jpg\" alt=\"B\" width=\"10\" height=\"10\">"),
+    ], mut single_reuse)
+    assert(has_rule(single_reuse, "hub-hero-reuse"))
+
+    let ws_toml = r#"
+[workspace]
+name = "multi-ws"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+
+[sites.hub]
+title = "Hub"
+base_url = "https://example.org"
+output_dir = "dist/hub"
+
+[sites.docs]
+title = "Docs"
+base_url = "https://docs.example.org"
+output_dir = "dist/docs"
+"#
+    let manifest = pulpcms.config.parse_manifest(ws_toml)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/hub")?
+        std.sys.Fs.make_dir_all("dist/docs")?
+        std.sys.write_text("dist/hub/index.html", make_ws_landing("Hub", "<a href=\"https://docs.example.org/#install\">Docs</a>", true))?
+        std.sys.write_text("dist/docs/index.html", make_ws_landing("Docs", "<h2 id=\"install\">Install</h2>", true))?
+        let m_ok = audit_manifest_workspace(manifest, ".", "")
+        assert(m_ok.passed)
+
+        std.sys.Fs.symlink("../outside.html", "dist/docs/evil.html")?
+        let m_sym = audit_manifest_workspace(manifest, ".", "")
+        assert(!m_sym.passed)
+        assert(has_rule(m_sym.findings, "symlink-refused"))
+
+        let (_, ws_rep) = evaluate_workspace_site_gates(manifest, ".", "hub", "dist/hub", "", BudgetConfig {}, "2026-12-30T11:37:32Z", false)
+        assert(!ws_rep.passed)
+        assert(has_rule(ws_rep.findings, "symlink-refused"))
+    }
+}

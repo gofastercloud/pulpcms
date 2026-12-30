@@ -1,0 +1,418 @@
+namespace pulpcms.release
+
+/// Configuration for post-deploy live verification against local `_headers`.
+@derive(Eq, Show)
+pub struct LiveVerifyConfig {
+    url: str,
+    dist_dir: str = "dist",
+    headers_path: str = "",
+    curl_bin: str = "curl",
+    timeout_secs: u64 = 15,
+    require_body_markers: bool = true,
+}
+
+/// Individual pass/fail check emitted during live site verification.
+@derive(Eq, Show)
+pub struct LiveVerifyCheck {
+    name: str,
+    passed: bool,
+    detail: str,
+}
+
+/// Aggregated result of verifying a live deployed URL against expected `_headers`.
+@derive(Eq, Show)
+pub struct LiveVerifyReport {
+    url: str,
+    headers_path: str,
+    status_code: u64,
+    passed: bool,
+    errors: Vec<str>,
+    checks: Vec<LiveVerifyCheck>,
+}
+
+priv fn is_safe_curl_bin(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 128 || raw.starts_with("-") || raw.contains("..") || has_control_byte(raw) {
+        return false
+    }
+    for tok in [" ", "\\", ";", "|", "&", "$", "`", "'", "\""] {
+        if raw.contains(tok) { return false }
+    }
+    true
+}
+
+priv fn effective_headers_path(cfg: LiveVerifyConfig) -> str {
+    if !cfg.headers_path.is_empty() { return cfg.headers_path.clone() }
+    pulpcms.media.join_media_path(cfg.dist_dir, "_headers")
+}
+
+/// Validates live verification configuration, failing closed on unsafe URLs, paths, or binaries.
+pub fn validate_live_verify_config(cfg: LiveVerifyConfig) fails { ReleaseError } {
+    let u = std.text.trim(cfg.url)
+    if u.is_empty() || u != cfg.url || u.starts_with("-") || has_control_byte(u)
+        || u.contains(" ") || !pulpcms.content.is_http_url(u) {
+        fail .InvalidInput { field: "url", value: cfg.url.clone() }
+    }
+    if cfg.headers_path.is_empty() {
+        require_safe_release_path(cfg.dist_dir)?
+    } else {
+        require_safe_release_path(cfg.headers_path)?
+    }
+    if !is_safe_curl_bin(cfg.curl_bin) {
+        fail .InvalidInput { field: "curl_bin", value: cfg.curl_bin.clone() }
+    }
+    if cfg.timeout_secs == 0 || cfg.timeout_secs > 120 {
+        fail .InvalidInput { field: "timeout_secs", value: "${cfg.timeout_secs}" }
+    }
+}
+
+priv fn normalise_header_value(raw: str) -> str {
+    let out = std.text.Builder.new()
+    let prev_ws = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ws = b == 32 || b == 9 || b == 10 || b == 13
+        if ws {
+            if !prev_ws { out.push_byte(32); prev_ws = true }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    std.text.trim(out.finish())
+}
+
+priv fn parse_header_lines_into(block: str, stop_on_non_root_rule: bool, mut map: Map<str, str>) {
+    let in_global = true
+    for raw in std.text.lines(block) {
+        let line = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if stop_on_non_root_rule && line.starts_with("/") {
+            let trimmed_rule = std.text.trim(line)
+            if trimmed_rule == "/*" { in_global = true; continue }
+            in_global = false
+            continue
+        }
+        if stop_on_non_root_rule && !in_global { continue }
+        let colon = std.text.find_byte_in(line, 0, line.len(), 58)
+        if colon == 0 || colon >= line.len() { continue }
+        let name = std.text.ascii_lower_str(std.text.trim(pulpcms.gate.slice_str(line, 0, colon)))
+        let val = normalise_header_value(pulpcms.gate.slice_str(line, colon + 1, line.len()))
+        if !name.is_empty() { let _ = map.insert(name, val) }
+    }
+}
+
+priv fn lookup_header(map: Map<str, str>, name: str) -> str {
+    try { map.get(name)?.clone() } catch { _ => "" }
+}
+
+/// Parses expected global (`/*`) security headers from `_headers`, failing closed when empty or missing COOP/CORP/CSP.
+pub fn parse_expected_security_headers(content: str) -> Map<str, str> fails { ReleaseError } {
+    if std.text.trim(content).is_empty() {
+        fail .InvalidInput { field: "_headers", value: "empty" }
+    }
+    let map = Map.new<str, str>()
+    parse_header_lines_into(content, true, mut map)
+    let csp = lookup_header(map, "content-security-policy")
+    let coop = lookup_header(map, "cross-origin-opener-policy")
+    let corp = lookup_header(map, "cross-origin-resource-policy")
+    if csp.is_empty() {
+        fail .InvalidInput { field: "_headers", value: "missing Content-Security-Policy" }
+    }
+    if coop.is_empty() || std.text.ascii_lower_str(coop) == "unsafe-none" {
+        fail .InvalidInput { field: "_headers", value: "missing or unsafe Cross-Origin-Opener-Policy" }
+    }
+    if corp.is_empty() {
+        fail .InvalidInput { field: "_headers", value: "missing Cross-Origin-Resource-Policy" }
+    }
+    map
+}
+
+/// Reads local `_headers` fail-closed: refuses symlinks, missing files, non-regular files, invalid UTF-8, and empty files.
+pub fn read_expected_headers_file(headers_path: str) -> str needs { std.sys.Fs } fails { ReleaseError } {
+    require_safe_release_path(headers_path)?
+    let exists = ensure_release_no_symlink_chain(headers_path)?
+    if !exists {
+        fail .IoError {
+            path: headers_path.clone(),
+            message: "missing _headers file; refusing to skip COOP/CORP/CSP parity check",
+        }
+    }
+    let st = try { std.sys.Fs.lstat(headers_path)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: headers_path.clone(), message: "failed to lstat _headers" }
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail .SymlinkRefused { path: headers_path.clone() }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail .InvalidInput { field: "_headers", value: "not a regular file" }
+    }
+    let content = try { std.sys.Fs.read_text(headers_path)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: headers_path.clone(), message: "failed to read _headers" }
+        std.Malformed { .. } => fail .SerialiseError { message: "invalid UTF-8 in _headers" }
+    }
+    if std.text.trim(content).is_empty() {
+        fail .InvalidInput { field: "_headers", value: "empty; refusing to skip COOP/CORP/CSP parity check" }
+    }
+    content
+}
+
+priv fn find_header_body_split(raw: str) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i < raw.len() {
+        if i + 3 < raw.len() && raw.byte(i) == 13 && raw.byte(i + 1) == 10
+            && raw.byte(i + 2) == 13 && raw.byte(i + 3) == 10 {
+            return .Some((i, i + 4))
+        }
+        if i + 1 < raw.len() && raw.byte(i) == 10 && raw.byte(i + 1) == 10 {
+            return .Some((i, i + 2))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn parse_status_code(header_block: str) -> Option<u64> {
+    let first_end = std.text.find_byte_in(header_block, 0, header_block.len(), 10)
+    let line = std.text.trim(pulpcms.gate.slice_str(header_block, 0, first_end))
+    if !std.text.ascii_lower_str(line).starts_with("http/") { return .None }
+    let sp1 = std.text.find_byte_in(line, 0, line.len(), 32)
+    if sp1 >= line.len() { return .None }
+    let rest = std.text.trim(pulpcms.gate.slice_str(line, sp1 + 1, line.len()))
+    let sp2 = std.text.find_byte_in(rest, 0, rest.len(), 32)
+    let code_str = pulpcms.gate.slice_str(rest, 0, sp2)
+    if code_str.len() != 3 { return .None }
+    try { .Some(std.num.parse_u64(code_str)?) } catch { _ => .None }
+}
+
+/// Splits raw `curl -i` output (including redirect chains) into `(status_code, final_headers, body)`.
+pub fn split_http_response(raw: str) -> (u64, str, str) fails { ReleaseError } {
+    let cursor = raw.clone()
+    let last_code: u64 = 0
+    let last_hdrs = ""
+    let hops: u64 = 0
+    while hops < 10 {
+        let (hdr_end, body_start) = match find_header_body_split(cursor) {
+            .Some(pair) => pair,
+            .None => fail .DeployFailed { target: "verify-live", message: "malformed HTTP response (missing header terminator)" },
+        }
+        let block = pulpcms.gate.slice_str(cursor, 0, hdr_end)
+        let code = match parse_status_code(block) {
+            .Some(c) => c,
+            .None => fail .DeployFailed { target: "verify-live", message: "malformed HTTP status line" },
+        }
+        let body = pulpcms.gate.slice_str(cursor, body_start, cursor.len())
+        last_code = code
+        last_hdrs = block
+        let is_interim_or_redirect = (code >= 100 && code < 200) || (code >= 300 && code < 400)
+        if is_interim_or_redirect && std.text.ascii_lower_str(std.text.trim_start(body)).starts_with("http/") {
+            cursor = std.text.trim_start(body)
+            hops = hops + 1
+            continue
+        }
+        return (last_code, last_hdrs, body)
+    }
+    fail .DeployFailed { target: "verify-live", message: "too many HTTP response blocks" }
+}
+
+priv fn record_check(
+    name: str,
+    passed: bool,
+    detail: str,
+    mut checks: Vec<LiveVerifyCheck>,
+    mut errors: Vec<str>,
+) {
+    checks.push(LiveVerifyCheck { name: name.clone(), passed, detail: detail.clone() })
+    if !passed { errors.push("${name}: ${detail}") }
+}
+
+priv fn check_header_parity(
+    header_name: str,
+    expected_map: Map<str, str>,
+    live_map: Map<str, str>,
+    case_insensitive: bool,
+    mut checks: Vec<LiveVerifyCheck>,
+    mut errors: Vec<str>,
+) {
+    let exp = lookup_header(expected_map, header_name)
+    let got = lookup_header(live_map, header_name)
+    if exp.is_empty() {
+        record_check("parity:${header_name}", false, "expected _headers missing ${header_name} (fail closed)", mut checks, mut errors)
+        return ()
+    }
+    if got.is_empty() {
+        record_check("parity:${header_name}", false, "live response missing ${header_name}", mut checks, mut errors)
+        return ()
+    }
+    let eq = if case_insensitive {
+        std.text.ascii_lower_str(exp) == std.text.ascii_lower_str(got)
+    } else {
+        exp == got
+    }
+    let msg = if eq { "matches local _headers" } else { "mismatch: expected '${exp}', got '${got}'" }
+    record_check("parity:${header_name}", eq, msg, mut checks, mut errors)
+}
+
+/// Verifies a live HTTP response against local `_headers` content.
+/// Never skips COOP/CORP/CSP parity: empty or invalid `_headers` always fails closed.
+pub fn verify_live_response(
+    cfg: LiveVerifyConfig,
+    expected_headers_raw: str,
+    status_code: u64,
+    raw_response_headers: str,
+    body: str,
+) -> LiveVerifyReport {
+    let checks = Vec.new<LiveVerifyCheck>()
+    let errors = Vec.new<str>()
+    let hdr_path = effective_headers_path(cfg)
+    let status_ok = status_code >= 200 && status_code < 300
+    record_check("http-status", status_ok, "HTTP ${status_code}", mut checks, mut errors)
+    let live_map = Map.new<str, str>()
+    parse_header_lines_into(raw_response_headers, false, mut live_map)
+    let expected_res: Result<Map<str, str>, ReleaseError> = try {
+        .Ok(parse_expected_security_headers(expected_headers_raw)?)
+    } catch { e => .Err(e) }
+    match expected_res {
+        .Ok(expected_map) => {
+            record_check("headers-file", true, "loaded valid _headers with CSP, COOP, and CORP", mut checks, mut errors)
+            check_header_parity("content-security-policy", expected_map, live_map, false, mut checks, mut errors)
+            check_header_parity("cross-origin-opener-policy", expected_map, live_map, true, mut checks, mut errors)
+            check_header_parity("cross-origin-resource-policy", expected_map, live_map, true, mut checks, mut errors)
+        }
+        .Err(err) => {
+            record_check("headers-file", false, "invalid or empty _headers (${err}); COOP/CORP/CSP parity check failed closed", mut checks, mut errors)
+            record_check("parity:content-security-policy", false, "skipped parity impossible — _headers invalid/empty", mut checks, mut errors)
+            record_check("parity:cross-origin-opener-policy", false, "skipped parity impossible — _headers invalid/empty", mut checks, mut errors)
+            record_check("parity:cross-origin-resource-policy", false, "skipped parity impossible — _headers invalid/empty", mut checks, mut errors)
+        }
+    }
+    let live_csp = lookup_header(live_map, "content-security-policy")
+    let live_csp_low = std.text.ascii_lower_str(live_csp)
+    let csp_beacon = live_csp_low.contains("cloudflareinsights") || live_csp_low.contains("beacon.min.js")
+    let csp_strict = !live_csp.is_empty() && !csp_beacon
+        && !live_csp_low.contains("'unsafe-inline'") && !live_csp_low.contains("'unsafe-eval'")
+    record_check("live-csp-strict", csp_strict, if csp_strict { "no unsafe-inline/eval or banned beacons" } else { "missing or weak CSP" }, mut checks, mut errors)
+    let nosniff = std.text.ascii_lower_str(lookup_header(live_map, "x-content-type-options")) == "nosniff"
+    record_check("x-content-type-options", nosniff, if nosniff { "nosniff" } else { "missing or invalid" }, mut checks, mut errors)
+    let hsts = std.text.ascii_lower_str(lookup_header(live_map, "strict-transport-security")).contains("max-age=")
+    record_check("strict-transport-security", hsts, if hsts { "present" } else { "missing max-age=" }, mut checks, mut errors)
+    let ref_pol = !lookup_header(live_map, "referrer-policy").is_empty()
+    record_check("referrer-policy", ref_pol, if ref_pol { "present" } else { "missing" }, mut checks, mut errors)
+    if cfg.require_body_markers {
+        let body_low = std.text.ascii_lower_str(body)
+        let body_beacon = body_low.contains("cloudflareinsights") || body_low.contains("beacon.min.js")
+        let body_ok = !std.text.trim(body).is_empty() && !body_beacon
+        record_check("body-hygiene", body_ok, if body_ok { "non-empty and free of banned beacons" } else { "empty body or banned beacon detected" }, mut checks, mut errors)
+    }
+    LiveVerifyReport { url: cfg.url.clone(), headers_path: hdr_path, status_code, passed: errors.is_empty(), errors, checks }
+}
+
+priv fn build_curl_command(cfg: LiveVerifyConfig) -> std.sys.Command {
+    let cmd = std.sys.command(cfg.curl_bin)
+    for a in ["-sS", "-L", "--max-redirs", "5", "--max-time", "${cfg.timeout_secs}", "-i", "--", cfg.url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+/// Fetches `cfg.url` via the injected command runner seam and verifies parity against local `_headers`.
+/// Fails closed if `_headers` is missing, symlinked, non-regular, unreadable, empty, or lacks COOP/CORP/CSP.
+pub fn verify_live_with(
+    cfg: LiveVerifyConfig,
+    run_fn: |std.sys.Command| -> Result<std.sys.Output, ReleaseError>,
+) -> LiveVerifyReport needs { std.sys.Fs } fails { ReleaseError } {
+    validate_live_verify_config(cfg)?
+    let hdr_path = effective_headers_path(cfg)
+    let expected_raw = read_expected_headers_file(hdr_path)?
+    let _ = parse_expected_security_headers(expected_raw)?
+    let output = run_fn(build_curl_command(cfg))?
+    match output.status {
+        .Code { code: 0 } => (),
+        .Code { code } => fail .DeployFailed {
+            target: "verify-live",
+            message: "curl exited with code ${code}: ${std.text.trim(output.stderr)}",
+        },
+        other => fail .DeployFailed { target: "verify-live", message: "curl terminated abnormally: ${other}" },
+    }
+    let (code, raw_hdrs, body) = split_http_response(output.stdout)?
+    verify_live_response(cfg, expected_raw, code, raw_hdrs, body)
+}
+
+/// Runs live HTTP verification using `std.sys.Process.run_status`.
+pub fn verify_live(cfg: LiveVerifyConfig) -> LiveVerifyReport needs { std.sys.Fs, std.sys.Process } fails { ReleaseError } {
+    verify_live_with(cfg, |cmd: std.sys.Command| {
+        try { .Ok(std.sys.Process.run_status(cmd)?) } catch {
+            e => .Err(.DeployFailed { target: "verify-live", message: "${e}" })
+        }
+    })?
+}
+
+/// Formats a `LiveVerifyReport` as human-readable text or JSON.
+pub fn format_live_verify_report(report: LiveVerifyReport, as_json: bool) -> str {
+    if !as_json {
+        let out = std.text.Builder.new()
+        out.push_line("verify-live ${report.url}: ${if report.passed { "PASS" } else { "FAIL" }} (status=${report.status_code}, headers=${report.headers_path})")
+        for c in report.checks {
+            out.push_line("  [${if c.passed { "OK" } else { "FAIL" }}] ${c.name}: ${c.detail}")
+        }
+        return out.finish()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "url", report.url, false)
+    pulpcms.media.push_json_field(mut out, "headers_path", report.headers_path, true)
+    pulpcms.media.push_json_u64(mut out, "status_code", report.status_code, true)
+    push_json_bool(mut out, "passed", report.passed, true)
+    push_json_str_array(mut out, "errors", report.errors, true)
+    out.push_str("}\n")
+    try { serialise_json_checked(out)? } catch { _ => "{\"passed\":false,\"errors\":[\"serialise-error\"]}\n" }
+}
+
+priv fn parse_verify_live_args(args: [str], default_dist: str, default_headers: str) -> Result<(LiveVerifyConfig, bool), str> {
+    let cfg = LiveVerifyConfig { url: "", dist_dir: default_dist.clone(), headers_path: default_headers.clone() }
+    let as_json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" { as_json = true; i = i + 1; continue }
+        if arg == "--no-body" { cfg.require_body_markers = false; i = i + 1; continue }
+        if i + 1 >= args.len() { return .Err("missing value for '${arg}'") }
+        let val = args[i + 1].clone()
+        match arg {
+            "--url" | "-u" => cfg.url = val,
+            "--dist" | "-d" => cfg.dist_dir = val,
+            "--headers" => cfg.headers_path = val,
+            "--curl" => cfg.curl_bin = val,
+            "--timeout" => {
+                let t = try { std.num.parse_u64(val)? } catch { _ => return .Err("invalid --timeout '${val}'") }
+                cfg.timeout_secs = t
+            }
+            _ => return .Err("unknown flag '${arg}'"),
+        }
+        i = i + 2
+    }
+    if cfg.url.is_empty() { return .Err("missing required --url <https://...>") }
+    .Ok((cfg, as_json))
+}
+
+/// CLI handler for `pulpcms verify-live --url <https://...> [--dist <dir>] [--headers <path>] [--curl <bin>] [--timeout <secs>] [--json]`.
+pub fn run_verify_live_command_with(
+    args: [str],
+    default_dist: str,
+    default_headers: str,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (cfg, as_json) = match parse_verify_live_args(args, default_dist, default_headers) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("pulpcms verify-live: ${msg}")
+            return 2
+        }
+    }
+    let report = try { verify_live(cfg)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("pulpcms verify-live: ${e}")
+            return 1
+        }
+    }
+    let _ = try { std.sys.Stdio.write_out(format_live_verify_report(report, as_json))? } catch { _ => () }
+    if report.passed { 0 } else { 1 }
+}

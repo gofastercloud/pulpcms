@@ -1,0 +1,343 @@
+namespace pulpcms.gate
+
+/// Minimum visible word count required on each workspace site landing page (`index.html`).
+pub const MIN_LANDING_WORDS: u64 = 250
+
+/// Input descriptor pointing to one built site directory inside a multi-site workspace.
+@derive(Eq, Show)
+pub struct WorkspaceSiteInput {
+    id: str,
+    base_url: str,
+    output_dir: str,
+}
+
+/// In-memory HTML document bundle for a single workspace site.
+@derive(Eq, Show)
+pub struct WorkspaceSiteDoc {
+    id: str,
+    base_url: str,
+    pages: Vec<(str, str)>,
+}
+
+priv struct NormalisedUrl {
+    prefix: str,
+    path: str,
+    fragment: str,
+}
+
+/// Selects the hub site ID from a workspace list (prefers `"hub"`, otherwise the first site).
+pub fn select_hub_site_id(sites: [WorkspaceSiteInput]) -> str {
+    for s in sites {
+        if s.id == "hub" { return s.id.clone() }
+    }
+    if sites.is_empty() { "" } else { sites[0].id.clone() }
+}
+
+/// Counts visible prose words inside an HTML document (scripts, styles, and tags stripped).
+pub fn count_html_words(html: str) -> u64 {
+    tokenise_words(strip_html_to_text(html)).len()
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47 { end = end - 1 }
+    slice_str(s, 0, end)
+}
+
+priv fn normalise_base_url(raw: str) -> str {
+    let t = std.text.trim(raw)
+    if !pulpcms.content.is_http_url(t) { return "" }
+    let q_pos = std.text.find_byte_in(t, 0, t.len(), 63)
+    let h_pos = std.text.find_byte_in(t, 0, q_pos, 35)
+    let no_qf = trim_trailing_slash(slice_str(t, 0, h_pos))
+    let scheme_end = find_substr(no_qf, "://", 0)
+    if scheme_end >= no_qf.len() { return "" }
+    let auth_end = std.text.find_byte_in(no_qf, scheme_end + 3, no_qf.len(), 47)
+    let origin = std.text.ascii_lower_str(slice_str(no_qf, 0, auth_end))
+    let path = slice_str(no_qf, auth_end, no_qf.len())
+    "${origin}${path}"
+}
+
+priv fn split_http_href(raw: str) -> Option<NormalisedUrl> {
+    let t = std.text.trim(raw)
+    if !pulpcms.content.is_http_url(t) { return .None }
+    let h_pos = std.text.find_byte_in(t, 0, t.len(), 35)
+    let before_h = slice_str(t, 0, h_pos)
+    let frag = if h_pos + 1 < t.len() { std.text.trim(slice_str(t, h_pos + 1, t.len())) } else { "" }
+    let q_pos = std.text.find_byte_in(before_h, 0, before_h.len(), 63)
+    let no_q = slice_str(before_h, 0, q_pos)
+    let scheme_end = find_substr(no_q, "://", 0)
+    if scheme_end >= no_q.len() { return .None }
+    let auth_end = std.text.find_byte_in(no_q, scheme_end + 3, no_q.len(), 47)
+    let origin = std.text.ascii_lower_str(slice_str(no_q, 0, auth_end))
+    let path = if auth_end < no_q.len() { slice_str(no_q, auth_end, no_q.len()) } else { "" }
+    .Some(NormalisedUrl { prefix: "${origin}${trim_trailing_slash(path)}", path, fragment: frag })
+}
+
+priv fn url_matches_base(norm_href: str, norm_base: str) -> bool {
+    if norm_base.is_empty() { return false }
+    if norm_href == norm_base { return true }
+    if !norm_href.starts_with(norm_base) { return false }
+    let next = norm_href.byte(norm_base.len())
+    next == 47 || next == 63 || next == 35
+}
+
+priv fn find_target_site(href_norm: str, bases: [(str, str)]) -> Option<(str, str)> {
+    let best_id = ""
+    let best_base = ""
+    for (id, base) in bases {
+        if url_matches_base(href_norm, base) && base.len() > best_base.len() {
+            best_id = id.clone()
+            best_base = base.clone()
+        }
+    }
+    if best_id.is_empty() { .None } else { .Some((best_id, best_base)) }
+}
+
+priv fn lookup_site_page_id(site_ids: Map<str, Set<str>>, rel: str) -> Option<str> {
+    let clean = trim_trailing_slash(rel)
+    if clean.is_empty() {
+        return if site_ids.contains("index.html") { .Some("index.html") } else { .None }
+    }
+    if site_ids.contains(clean) { return .Some(clean.clone()) }
+    let idx = "${clean}/index.html"
+    if site_ids.contains(idx) { return .Some(idx) }
+    let htm = "${clean}.html"
+    if site_ids.contains(htm) { return .Some(htm) }
+    .None
+}
+
+priv fn is_relative_link_to_site(raw_href: str, site_id: str) -> bool {
+    let t = std.text.trim(raw_href)
+    let cut = std.text.find_byte_in(t, 0, std.text.find_byte_in(t, 0, t.len(), 63), 35)
+    let clean = trim_trailing_slash(slice_str(t, 0, cut))
+    clean == "/${site_id}" || clean == "../${site_id}" || clean == "./${site_id}"
+        || clean == "${site_id}" || clean.starts_with("/${site_id}/") || clean.starts_with("../${site_id}/")
+}
+
+priv fn collect_hub_hrefs(sites: [WorkspaceSiteDoc], hub_id: str) -> (bool, Vec<str>) {
+    let hrefs = Vec.new<str>()
+    let found = false
+    for s in sites {
+        if s.id != hub_id { continue }
+        found = true
+        for (_, html) in s.pages {
+            for a in for_each_tag_open(html, "a") {
+                match get_tag_attr(a, "href") {
+                    .Some(h) => hrefs.push(std.text.trim(h)),
+                    .None => (),
+                }
+            }
+        }
+    }
+    (found, hrefs)
+}
+
+priv fn hub_links_target(hub_hrefs: [str], target_id: str, target_base: str) -> bool {
+    for raw_href in hub_hrefs {
+        if is_relative_link_to_site(raw_href, target_id) { return true }
+        match split_http_href(raw_href) {
+            .Some(u) => if url_matches_base(u.prefix, target_base) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+priv fn check_hub_links_every_site(
+    sites: [WorkspaceSiteDoc],
+    bases: [(str, str)],
+    hub_id: str,
+    mut out: Vec<GateFinding>,
+) {
+    if sites.len() <= 1 { return () }
+    let (found_hub, hub_hrefs) = collect_hub_hrefs(sites, hub_id)
+    if !found_hub {
+        push_f(mut out, .Links, .Error, "workspace", "hub-missing", "hub site '${hub_id}' not found in workspace")
+        return ()
+    }
+    for (target_id, target_base) in bases {
+        if target_id == hub_id { continue }
+        if !hub_links_target(hub_hrefs, target_id, target_base) {
+            push_f(
+                mut out, .Links, .Error, "${hub_id}/index.html", "hub-missing-site-link",
+                "hub site '${hub_id}' does not link to site '${target_id}' (${target_base})",
+            )
+        }
+    }
+}
+
+priv fn check_one_cross_site_frag(
+    src_path: str,
+    raw_href: str,
+    bases: [(str, str)],
+    all_ids: Map<str, Map<str, Set<str>>>,
+    mut out: Vec<GateFinding>,
+) {
+    let u = match split_http_href(raw_href) { .Some(v) => v, .None => return () }
+    if u.fragment.is_empty() || std.text.ascii_lower_str(u.fragment) == "top" { return () }
+    let (target_id, target_base) = match find_target_site(u.prefix, bases) { .Some(v) => v, .None => return () }
+    let rel_raw = slice_str(u.prefix, target_base.len(), u.prefix.len())
+    let rel = if rel_raw.starts_with("/") { slice_str(rel_raw, 1, rel_raw.len()) } else { rel_raw }
+    let site_pages = try { all_ids.get(target_id)?.clone() } catch { _ => return () }
+    let target_page = match lookup_site_page_id(site_pages, rel) {
+        .Some(p) => p,
+        .None => {
+            push_f(
+                mut out, .Links, .Error, src_path, "cross-site-broken-link",
+                "cross-site link '${raw_href}' targets missing page in site '${target_id}'",
+            )
+            return ()
+        }
+    }
+    let has_id = try { site_pages.get(target_page)?.contains(u.fragment) } catch { _ => false }
+    if !has_id {
+        push_f(
+            mut out, .Links, .Error, src_path, "cross-site-broken-fragment",
+            "missing cross-site fragment '#${u.fragment}' in '${target_id}/${target_page}'",
+        )
+    }
+}
+
+priv fn check_landing_floor(site: WorkspaceSiteDoc, mut out: Vec<GateFinding>) {
+    let idx_html = ""
+    let found = false
+    for (rel, html) in site.pages {
+        if rel == "index.html" { idx_html = html.clone(); found = true; break }
+    }
+    let path = "${site.id}/index.html"
+    if !found {
+        push_f(mut out, .Hygiene, .Error, path, "landing-missing", "site '${site.id}' is missing index.html")
+        return ()
+    }
+    let words = count_html_words(idx_html)
+    if words < MIN_LANDING_WORDS {
+        push_f(
+            mut out, .Hygiene, .Error, path, "landing-min-words",
+            "landing page has ${words} words (minimum ${MIN_LANDING_WORDS})",
+        )
+    }
+    if !has_styled_pulp_btn_cta(idx_html) {
+        push_f(
+            mut out, .A11y, .Error, path, "landing-missing-pulp-btn",
+            "landing page requires at least one styled .pulp-btn link and no unstyled CTA paragraph",
+        )
+    }
+}
+
+/// Checks for duplicate `hub_hero.jpg` usage across pages within a single site output.
+pub fn audit_single_site_hero_reuse(html_docs: [(str, str)], mut out: Vec<GateFinding>) {
+    let total: u64 = 0
+    let where_buf = std.text.Builder.new()
+    for (rel, html) in html_docs {
+        let uses = count_hub_hero_uses(html)
+        if uses > 0 {
+            if total > 0 { where_buf.push_str(", ") }
+            where_buf.push_str("${rel}(${uses}x)")
+            total = total + uses
+        }
+    }
+    if total > 1 {
+        push_f(
+            mut out, .Hygiene, .Error, "hub_hero.jpg", "hub-hero-reuse",
+            "hub_hero.jpg reused ${total} times (${where_buf.finish()})",
+        )
+    }
+}
+
+priv fn check_workspace_hero_reuse(sites: [WorkspaceSiteDoc], mut out: Vec<GateFinding>) {
+    let total: u64 = 0
+    let where_buf = std.text.Builder.new()
+    for site in sites {
+        for (rel, html) in site.pages {
+            let uses = count_hub_hero_uses(html)
+            if uses > 0 {
+                if total > 0 { where_buf.push_str(", ") }
+                where_buf.push_str("${site.id}/${rel}(${uses}x)")
+                total = total + uses
+            }
+        }
+    }
+    if total > 1 {
+        push_f(
+            mut out, .Hygiene, .Error, "workspace", "hub-hero-reuse",
+            "hub_hero.jpg reused ${total} times across workspace (${where_buf.finish()})",
+        )
+    }
+}
+
+/// Audits cross-site workspace invariants over in-memory HTML bundles:
+/// hub links every site, cross-site `#fragment` targets resolve, `hub_hero.jpg` is not reused,
+/// and every site's `index.html` has >=250 visible words and >=1 `.pulp-btn` anchor.
+pub fn audit_workspace_docs(sites: [WorkspaceSiteDoc], hub_id: str) -> GateReport {
+    let out = Vec.new<GateFinding>()
+    if sites.is_empty() {
+        push_f(mut out, .Hygiene, .Error, "workspace", "workspace-empty", "workspace contains no sites")
+        return summarise_findings(move out)
+    }
+    let bases = Vec.new<(str, str)>()
+    let all_ids = Map.new<str, Map<str, Set<str>>>()
+    for site in sites {
+        bases.push((site.id.clone(), normalise_base_url(site.base_url)))
+        let p_ids = Map.new<str, Set<str>>()
+        for (rel, html) in site.pages {
+            let _ = p_ids.insert(rel.clone(), collect_page_ids(html))
+        }
+        let _ = all_ids.insert(site.id.clone(), p_ids)
+        check_landing_floor(site, mut out)
+    }
+    let eff_hub = if hub_id.is_empty() { sites[0].id.clone() } else { hub_id }
+    check_hub_links_every_site(sites, bases, eff_hub, mut out)
+    for site in sites {
+        for (rel, html) in site.pages {
+            let src_path = "${site.id}/${rel}"
+            for a in for_each_tag_open(html, "a") {
+                match get_tag_attr(a, "href") {
+                    .Some(h) => check_one_cross_site_frag(src_path, std.text.trim(h), bases, all_ids, mut out),
+                    .None => (),
+                }
+            }
+        }
+    }
+    check_workspace_hero_reuse(sites, mut out)
+    summarise_findings(move out)
+}
+
+/// Scans built site directories (refusing symlinks and unsafe paths) and audits cross-site invariants.
+pub fn audit_workspace_dirs(sites: [WorkspaceSiteInput], hub_id: str) -> GateReport needs { std.sys.Fs } {
+    let io_out = Vec.new<GateFinding>()
+    let docs = Vec.new<WorkspaceSiteDoc>()
+    for site in sites {
+        if !pulpcms.content.is_safe_rel_path(site.output_dir) {
+            push_f(mut io_out, .Hygiene, .Error, site.output_dir, "unsafe-path", "unsafe site output directory path")
+            continue
+        }
+        let files = Vec.new<str>()
+        collect_output_files(site.output_dir, "", mut files, mut io_out)
+        let pages = Vec.new<(str, str)>()
+        for rel in files {
+            if std.text.ascii_lower_str(rel).ends_with(".html") {
+                pages.push((rel.clone(), read_safe_text(site.output_dir, rel)))
+            }
+        }
+        docs.push(WorkspaceSiteDoc { id: site.id.clone(), base_url: site.base_url.clone(), pages })
+    }
+    let doc_report = audit_workspace_docs(docs, hub_id)
+    for f in doc_report.findings { io_out.push(f.clone()) }
+    summarise_findings(move io_out)
+}
+
+/// Runs the workspace cross-site gate across all sites declared in `manifest` under `repo_root`.
+pub fn audit_manifest_workspace(
+    manifest: pulpcms.config.Manifest,
+    repo_root: str,
+    hub_id_override: str,
+) -> GateReport needs { std.sys.Fs } {
+    let inputs = Vec.new<WorkspaceSiteInput>()
+    for s in manifest.sites {
+        let dir = if repo_root.is_empty() || repo_root == "." { s.output_dir.clone() } else { join_gate_path(repo_root, s.output_dir) }
+        inputs.push(WorkspaceSiteInput { id: s.id.clone(), base_url: s.base_url.clone(), output_dir: dir })
+    }
+    let hub_id = if hub_id_override.is_empty() { select_hub_site_id(inputs) } else { hub_id_override }
+    audit_workspace_dirs(inputs, hub_id)
+}

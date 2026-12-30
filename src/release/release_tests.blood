@@ -318,3 +318,104 @@ test "regression: serialisation fails closed instead of emitting empty payload_j
     let decoded = decode_release_record(encode_release_record(gh_rec)?)?
     assert(decoded == gh_rec)
 }
+
+priv fn sample_live_headers() -> str {
+    "/*\n  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Resource-Policy: same-origin\n  X-Content-Type-Options: nosniff\n  Strict-Transport-Security: max-age=31536000; includeSubDomains\n  Referrer-Policy: strict-origin-when-cross-origin\n"
+}
+
+priv fn sample_live_http_ok() -> str {
+    "HTTP/1.1 301 Moved Permanently\r\nLocation: https://example.org/\r\n\r\nHTTP/2 200 OK\r\ncontent-security-policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'\r\ncross-origin-opener-policy: same-origin\r\ncross-origin-resource-policy: same-origin\r\nx-content-type-options: nosniff\r\nstrict-transport-security: max-age=31536000; includeSubDomains\r\nreferrer-policy: strict-origin-when-cross-origin\r\n\r\n<!doctype html><html><body><h1>Live</h1></body></html>"
+}
+
+priv fn has_lv_check(report: LiveVerifyReport, name: str, want_pass: bool) -> bool {
+    for c in report.checks {
+        if c.name == name && c.passed == want_pass { return true }
+    }
+    false
+}
+
+test "verify-live enforces COOP/CORP/CSP parity and fails closed on missing, symlinked, empty, or incomplete _headers" {
+    let cfg = LiveVerifyConfig { url: "https://example.org/", dist_dir: "dist" }
+    let (code, hdrs, body) = split_http_response(sample_live_http_ok())?
+    assert(code == 200)
+    assert(body.contains("<h1>Live</h1>"))
+    assert(hdrs.contains("cross-origin-opener-policy: same-origin"))
+
+    // Direct verify_live_response with empty _headers MUST fail closed (never skip parity).
+    let empty_rep = verify_live_response(cfg, "", 200, hdrs, body)
+    assert(!empty_rep.passed)
+    assert(has_lv_check(empty_rep, "headers-file", false))
+    assert(has_lv_check(empty_rep, "parity:content-security-policy", false))
+    assert(has_lv_check(empty_rep, "parity:cross-origin-opener-policy", false))
+    assert(has_lv_check(empty_rep, "parity:cross-origin-resource-policy", false))
+
+    // Live header mismatch fails parity.
+    let drift_hdrs = "content-security-policy: default-src 'self'\ncross-origin-opener-policy: unsafe-none\ncross-origin-resource-policy: cross-origin\nx-content-type-options: nosniff\nstrict-transport-security: max-age=31536000\nreferrer-policy: no-referrer\n"
+    let drift_rep = verify_live_response(cfg, sample_live_headers(), 200, drift_hdrs, body)
+    assert(!drift_rep.passed)
+    assert(has_lv_check(drift_rep, "parity:content-security-policy", false))
+    assert(has_lv_check(drift_rep, "parity:cross-origin-opener-policy", false))
+    assert(has_lv_check(drift_rep, "parity:cross-origin-resource-policy", false))
+
+    // Unsafe config rejected fail-closed.
+    let bad_url_err = try {
+        let _ = validate_live_verify_config(LiveVerifyConfig { url: "ftp://bad.example" })?
+        ReleaseError.NotFound { release_id: "none" }
+    } catch { e => e }
+    assert(match bad_url_err { .InvalidInput { field: "url", .. } => true, _ => false })
+
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        // Missing _headers -> fails closed with IoError (never skips).
+        std.sys.Fs.make_dir_all("dist")?
+        let miss_err = try {
+            let _ = verify_live_with(cfg, |_| .Ok(std.sys.Output { status: .Code { code: 0 }, stdout: sample_live_http_ok(), stderr: "" }))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(match miss_err { .IoError { path: "dist/_headers", .. } => true, _ => false })
+
+        // Empty _headers -> fails closed with InvalidInput.
+        std.sys.write_text("dist/_headers", "   \n\t\n")?
+        let empty_err = try {
+            let _ = verify_live_with(cfg, |_| .Ok(std.sys.Output { status: .Code { code: 0 }, stdout: sample_live_http_ok(), stderr: "" }))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(match empty_err { .InvalidInput { field: "_headers", .. } => true, _ => false })
+
+        // _headers missing CORP -> fails closed.
+        std.sys.write_text("dist/_headers", "/*\n  Content-Security-Policy: default-src 'self'\n  Cross-Origin-Opener-Policy: same-origin\n")?
+        let incomplete_err = try {
+            let _ = verify_live_with(cfg, |_| .Ok(std.sys.Output { status: .Code { code: 0 }, stdout: sample_live_http_ok(), stderr: "" }))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(match incomplete_err { .InvalidInput { field: "_headers", .. } => true, _ => false })
+
+        // Valid _headers + matching live response -> passes cleanly.
+        std.sys.write_text("dist/_headers", sample_live_headers())?
+        let ok_rep = verify_live_with(cfg, |cmd| {
+            assert(cmd.program == "curl")
+            .Ok(std.sys.Output { status: .Code { code: 0 }, stdout: sample_live_http_ok(), stderr: "" })
+        })?
+        assert(ok_rep.passed)
+        assert(ok_rep.errors.is_empty())
+        assert(has_lv_check(ok_rep, "parity:content-security-policy", true))
+        assert(has_lv_check(ok_rep, "parity:cross-origin-opener-policy", true))
+        assert(has_lv_check(ok_rep, "parity:cross-origin-resource-policy", true))
+        let json_out = format_live_verify_report(ok_rep, true)
+        assert(json_out.contains("\"passed\": true"))
+
+        // Symlinked _headers -> fails closed with SymlinkRefused.
+        std.sys.Fs.make_dir_all("sym_dist")?
+        std.sys.write_text("outside_headers", sample_live_headers())?
+        std.sys.Fs.symlink("../outside_headers", "sym_dist/_headers")?
+        let sym_err = try {
+            let _ = verify_live_with(LiveVerifyConfig { url: "https://example.org/", dist_dir: "sym_dist" }, |_| .Ok(std.sys.Output { status: .Code { code: 0 }, stdout: sample_live_http_ok(), stderr: "" }))?
+            ReleaseError.NotFound { release_id: "none" }
+        } catch { e => e }
+        assert(sym_err == ReleaseError.SymlinkRefused { path: "sym_dist/_headers" })
+
+        // CLI argument validation and missing-_headers exit code.
+        assert(run_verify_live_command_with([], "dist", "") == 2)
+        std.sys.Fs.make_dir_all("empty_dist")?
+        assert(run_verify_live_command_with(["--url", "https://example.org/", "--dist", "empty_dist"], "dist", "") == 1)
+    }
+}

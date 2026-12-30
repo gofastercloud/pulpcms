@@ -7,7 +7,7 @@ pub fn version() -> str {
 
 /// Returns the top-level CLI usage summary.
 pub fn usage() -> str {
-    "pulpcms 0.1.0 — Git-native static CMS\nUsage: pulpcms [--repo <path>] <command> [args]\n\nCommands:\n  init      Scaffold a standalone content repository\n  build     Compile configured site(s) to static HTML/assets\n  serve     Start the local Operator & Approval Web UI\n  mcp       Serve JSON-RPC 2.0 MCP tools over stdio\n  media     Plan media assets (plan --content --assets --design --manifest --provider)\n  release   Approve or reject a staged release record\n  gate      Evaluate a11y, SEO, Lighthouse, and SlopTotal gates\n  run       Run a single-shot specialist rubric check\n  version   Print version information\n  help      Show this help message\n"
+    "pulpcms 0.1.0 — Git-native static CMS\nUsage: pulpcms [--repo <path>] <command> [args]\n\nCommands:\n  init         Scaffold a standalone content repository\n  build        Compile configured site(s) to static HTML/assets\n  serve        Start the local Operator & Approval Web UI\n  mcp          Serve JSON-RPC 2.0 MCP tools over stdio\n  media        Plan media assets (plan --content --assets --design --manifest --provider)\n  release      Approve or reject a staged release record\n  verify-live  Verify live deployed headers (COOP/CORP/CSP parity) against _headers\n  gate         Evaluate a11y, SEO, Lighthouse, SlopTotal, and workspace gates\n  run          Run a single-shot specialist rubric check\n  version      Print version information\n  help         Show this help message\n"
 }
 
 priv struct GlobalCli {
@@ -216,12 +216,9 @@ priv fn dispatch_release(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.s
 }
 
 priv struct GateCliOpts {
-    cfg_path: str,
-    site_id: str = "",
-    out_override: str = "",
+    cfg_path: str, site_id: str = "", out_override: str = "", hub_id: str = "",
     now_iso: str = pulpcms.runner.DEFAULT_NOW_ISO,
-    require_aaa: bool = false,
-    as_json: bool = false,
+    require_aaa: bool = false, as_json: bool = false, workspace: bool = false,
 }
 
 priv fn parse_gate_args(repo: str, args: [str]) -> Result<GateCliOpts, str> {
@@ -231,12 +228,14 @@ priv fn parse_gate_args(repo: str, args: [str]) -> Result<GateCliOpts, str> {
         let arg = args[i]
         if arg == "--aaa" { opts.require_aaa = true; i = i + 1; continue }
         if arg == "--json" { opts.as_json = true; i = i + 1; continue }
+        if arg == "--workspace" { opts.workspace = true; i = i + 1; continue }
         if i + 1 >= args.len() { return .Err("missing value for '${arg}'") }
         let val = args[i + 1].clone()
         match arg {
             "--config" | "-c" => opts.cfg_path = val,
             "--site" | "-s" => opts.site_id = val,
             "--output" | "-o" => opts.out_override = val,
+            "--hub" => opts.hub_id = val,
             "--now" => opts.now_iso = val,
             _ => return .Err("unknown flag '${arg}'"),
         }
@@ -282,26 +281,29 @@ priv fn push_json_findings(mut out: std.bytes.Bytes, findings: [pulpcms.gate.Gat
     first
 }
 
-priv fn format_gate_line(selected: str, sum: pulpcms.gate.SiteGateSummary, as_json: bool) -> str {
+priv fn format_gate_line(selected: str, sum: pulpcms.gate.SiteGateSummary, ws: pulpcms.gate.GateReport, as_json: bool) -> str {
+    let passed = sum.passed && ws.passed
     if !as_json {
         let out = std.text.Builder.new()
-        out.push_line("gate ${selected}: ${if sum.passed { "PASS" } else { "FAIL" }} (errors=${sum.audit.errors}, warnings=${sum.audit.warnings}, lighthouse=${sum.lighthouse.composite}, slop_peak=${sum.slop.peak_score})")
+        out.push_line("gate ${selected}: ${if passed { "PASS" } else { "FAIL" }} (errors=${sum.audit.errors + ws.errors}, warnings=${sum.audit.warnings + ws.warnings}, lighthouse=${sum.lighthouse.composite}, slop_peak=${sum.slop.peak_score})")
         push_findings_text(mut out, sum.audit.findings)
         push_findings_text(mut out, sum.lighthouse.findings)
+        push_findings_text(mut out, ws.findings)
         return out.finish()
     }
     let out = std.bytes.Bytes.new()
     out.push_str("{")
     pulpcms.media.push_json_field(mut out, "site_id", selected, false)
-    out.push_str(",\"passed\":${if sum.passed { "true" } else { "false" }}")
-    pulpcms.media.push_json_u64(mut out, "errors", sum.audit.errors, true)
-    pulpcms.media.push_json_u64(mut out, "warnings", sum.audit.warnings, true)
+    out.push_str(",\"passed\":${if passed { "true" } else { "false" }}")
+    pulpcms.media.push_json_u64(mut out, "errors", sum.audit.errors + ws.errors, true)
+    pulpcms.media.push_json_u64(mut out, "warnings", sum.audit.warnings + ws.warnings, true)
     pulpcms.media.push_json_u64(mut out, "lighthouse", sum.lighthouse.composite, true)
     pulpcms.media.push_json_u64(mut out, "slop_avg", sum.slop.avg_score, true)
     pulpcms.media.push_json_u64(mut out, "slop_peak", sum.slop.peak_score, true)
     out.push_str(",\"findings\":[")
     let first = push_json_findings(mut out, sum.audit.findings, true)
-    let _ = push_json_findings(mut out, sum.lighthouse.findings, first)
+    let second = push_json_findings(mut out, sum.lighthouse.findings, first)
+    let _ = push_json_findings(mut out, ws.findings, second)
     out.push_str("]}\n")
     try { out.to_str()? } catch { _ => "{\"passed\":false,\"findings\":[]}\n" }
 }
@@ -327,7 +329,7 @@ priv fn dispatch_gate(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.
     }
     let selected = if opts.site_id.is_empty() { manifest.sites[0].id.clone() } else { opts.site_id }
     let eff_repo = if repo != "." { repo.clone() } else { parent_dir_of(opts.cfg_path) }
-    let target_dir = opts.out_override
+    let target_dir = opts.out_override.clone()
     if target_dir.is_empty() {
         for site in manifest.sites {
             if site.id == selected { target_dir = join_repo_path(eff_repo, site.output_dir) }
@@ -341,16 +343,44 @@ priv fn dispatch_gate(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.
         std.sys.Stdio.eprintln("pulpcms gate: unsafe output path '${target_dir}'")
         return 2
     }
-    let sum = if target_dir.starts_with("/") {
-        provide { pulpcms.build.RepoRootFs(target_dir) } {
-            pulpcms.gate.evaluate_site_gates(".", manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa)
+    let run_ws = opts.workspace || (opts.out_override.is_empty() && manifest.sites.len() > 1)
+    let (sum, ws) = if run_ws && eff_repo.starts_with("/") {
+        let rel_t = try { std.text.strip_prefix(target_dir, if eff_repo == "/" { "/" } else { "${eff_repo}/" })? } catch { _ => target_dir.clone() }
+        provide { pulpcms.build.RepoRootFs(eff_repo) } {
+            pulpcms.gate.evaluate_workspace_site_gates(manifest, ".", selected, rel_t, opts.hub_id, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa)
         }
+    } else if run_ws {
+        pulpcms.gate.evaluate_workspace_site_gates(manifest, eff_repo, selected, target_dir, opts.hub_id, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa)
     } else {
-        pulpcms.gate.evaluate_site_gates(target_dir, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa)
+        let s = if target_dir.starts_with("/") {
+            provide { pulpcms.build.RepoRootFs(target_dir) } { pulpcms.gate.evaluate_site_gates(".", manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa) }
+        } else { pulpcms.gate.evaluate_site_gates(target_dir, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa) }
+        (s, pulpcms.gate.summarise_findings(Vec.new()))
     }
-    let line = format_gate_line(selected, sum, opts.as_json)
+    let line = format_gate_line(selected, sum, ws, opts.as_json)
     let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
-    if sum.passed { 0 } else { 1 }
+    if sum.passed && ws.passed { 0 } else { 1 }
+}
+
+priv fn dispatch_verify_live(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dist = match find_flag_value(args, "--dist", "-d") { .Some(d) => d, .None => join_repo_path(repo, "dist") }
+    let hdrs = match find_flag_value(args, "--headers", "") { .Some(h) => h, .None => "" }
+    let fwd = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--dist" || a == "-d" || a == "--headers") && i + 1 < args.len() { i = i + 2; continue }
+        fwd.push(a.clone()); i = i + 1
+    }
+    if !hdrs.is_empty() && hdrs.starts_with("/") {
+        let par = parent_dir_of(hdrs)
+        let leaf = try { std.text.strip_prefix(hdrs, if par == "/" { "/" } else { "${par}/" })? } catch { _ => hdrs }
+        return provide { pulpcms.build.RepoRootFs(par) } { pulpcms.release.run_verify_live_command_with(fwd, ".", leaf) }
+    }
+    if dist.starts_with("/") {
+        return provide { pulpcms.build.RepoRootFs(dist) } { pulpcms.release.run_verify_live_command_with(fwd, ".", hdrs) }
+    }
+    pulpcms.release.run_verify_live_command_with(fwd, dist, hdrs)
 }
 
 priv fn dispatch_run(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -403,6 +433,7 @@ pub fn main() -> u8 {
             "mcp" => pulpcms.mcp.run_mcp_command(cli.rest),
             "media" => dispatch_media(cli.repo, cli.rest),
             "release" => dispatch_release(cli.repo, cli.rest),
+            "verify-live" => dispatch_verify_live(cli.repo, cli.rest),
             "gate" => dispatch_gate(cli.repo, cli.rest),
             "run" => dispatch_run(cli.repo, cli.rest),
             _ => {

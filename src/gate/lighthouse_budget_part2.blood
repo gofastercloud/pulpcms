@@ -158,13 +158,13 @@ pub fn audit_robots_llms_conflict(robots: str, llms: str, mut out: Vec<GateFindi
     }
 }
 
-priv fn join_gate_path(base: str, child: str) -> str {
+fn join_gate_path(base: str, child: str) -> str {
     if base.is_empty() || base == "." { return child.clone() }
     if child.is_empty() || child == "." { return base.clone() }
     if base.ends_with("/") { "${base}${child}" } else { "${base}/${child}" }
 }
 
-priv fn collect_output_files(root: str, rel_dir: str, mut files: Vec<str>, mut out: Vec<GateFinding>) needs { std.sys.Fs } {
+fn collect_output_files(root: str, rel_dir: str, mut files: Vec<str>, mut out: Vec<GateFinding>) needs { std.sys.Fs } {
     let full = join_gate_path(root, rel_dir)
     let entries = try { std.sys.Fs.list(full)? } catch {
         std.sys.IoError { .. } => { push_f(mut out, .Hygiene, .Error, full, "io-list", "failed to list output dir"); return () }
@@ -178,9 +178,12 @@ priv fn collect_output_files(root: str, rel_dir: str, mut files: Vec<str>, mut o
     }
 }
 
-priv fn read_safe_text(root: str, rel: str) -> str needs { std.sys.Fs } {
+fn read_safe_text(root: str, rel: str) -> str needs { std.sys.Fs } {
     if !pulpcms.content.is_safe_rel_path(rel) { return "" }
-    try { std.sys.Fs.read_text(join_gate_path(root, rel))? } catch { _ => "" }
+    let full = join_gate_path(root, rel)
+    let is_reg = try { std.sys.Fs.lstat(full)?.kind == std.sys.FileKind.File } catch { _ => false }
+    if !is_reg { return "" }
+    try { std.sys.Fs.read_text(full)? } catch { _ => "" }
 }
 
 priv fn file_byte_len(root: str, rel: str) -> u64 needs { std.sys.Fs } {
@@ -242,6 +245,7 @@ priv fn audit_site_cross_checks(
     if (css_docs.len() > 0 || has_code_tag) && !has_code_overflow_wrap(combined) {
         push_f(mut out, .A11y, .Error, "styles", "code-overflow-wrap", "missing overflow-wrap: anywhere for inline <code> elements")
     }
+    audit_single_site_hero_reuse(html_docs, mut out)
 }
 
 priv fn audit_site_hygiene_files(output_dir: str, known: Set<str>, now_iso: str, mut out: Vec<GateFinding>) needs { std.sys.Fs } {
@@ -311,4 +315,21 @@ fn scan_output_dir(
     }
     if do_audit { audit_site_cross_checks(html_docs, css_docs, css_map, known, require_aaa, mut out) }
     (out, sizes, missing_vp, prose.finish())
+}
+
+/// Evaluates both the selected site's full gate suite and cross-site workspace invariants.
+pub fn evaluate_workspace_site_gates(
+    manifest: pulpcms.config.Manifest,
+    repo_root: str,
+    selected: str,
+    target_dir: str,
+    hub_id: str,
+    budget: BudgetConfig,
+    now_iso: str,
+    require_aaa: bool,
+) -> (SiteGateSummary, GateReport) needs { std.sys.Fs } {
+    let site_sum = evaluate_site_gates(target_dir, manifest.gates, budget, now_iso, require_aaa)
+    let ws_rep = audit_manifest_workspace(manifest, repo_root, hub_id)
+    let _ = selected
+    (site_sum, ws_rep)
 }
