@@ -380,9 +380,11 @@ priv fn collect_asset_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fa
 
 priv fn normalise_ref_target(assets_dir: str, target: str) -> str {
     let clean = std.text.trim(target)
-    if clean.starts_with("./") && clean.len() > 2 {
-        clean = try { std.text.from_utf8_slice(clean[2..clean.len()])? } catch { _ => clean }
+    while clean.starts_with("./") {
+        let next = try { std.text.from_utf8_slice(clean[2..clean.len()])? } catch { _ => break }
+        clean = next
     }
+    if clean.is_empty() || clean == "." { return clean }
     if clean.starts_with("${assets_dir}/") || clean == assets_dir || clean.starts_with("/") { return clean }
     join_media_path(assets_dir, clean)
 }
@@ -412,6 +414,7 @@ pub fn audit_site_media(
         if std.text.trim(r.alt).is_empty() { report.missing_alt.push("${r.source_path}:${r.target}") }
         if !pulpcms.content.is_safe_rel_path(r.target) { report.broken_refs.push("${r.source_path}:${r.target}"); continue }
         let resolved = normalise_ref_target(assets_dir, r.target)
+        if resolved.is_empty() || resolved == "." { report.broken_refs.push("${r.source_path}:${r.target}"); continue }
         let _ = referenced.insert(resolved.clone())
         let _ = referenced.insert(r.target.clone())
         if !manifest_paths.contains(resolved) && !ensure_no_symlink_chain(resolved)? {

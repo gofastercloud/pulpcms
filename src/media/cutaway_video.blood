@@ -1,6 +1,8 @@
 namespace pulpcms.media
 
 /// Supported asset kinds produced or consumed by the optional Cutaway 3D product-film pipeline.
+/// **Staged (unwired)** library API (retained in W2B-10 per `ARCHITECTURE.md` and `QUICKSTART.md`
+/// for follow-on CLI wiring into `pulpcms media`, covered by unit tests in `cutaway_video_tests.blood`).
 @derive(Copy, Eq, Show)
 pub enum VideoAssetKind { Mp4, Webm, Vtt, Poster }
 

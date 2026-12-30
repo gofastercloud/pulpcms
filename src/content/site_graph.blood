@@ -52,10 +52,16 @@ priv fn strip_query_and_fragment(target: str) -> str {
 }
 
 priv fn strip_leading_dot_slash(path: str) -> str {
-    if path.starts_with("./") && path.len() > 2 {
-        return try { std.text.from_utf8_slice(path[2..path.len()])? } catch { _ => path.clone() }
+    let cur = path.clone()
+    while cur.starts_with("./") {
+        let next = try { std.text.from_utf8_slice(cur[2..cur.len()])? } catch { _ => break }
+        cur = next
     }
-    path.clone()
+    cur
+}
+
+priv fn is_markdown_path(path: str) -> bool {
+    std.text.ascii_lower_str(path).ends_with(".md")
 }
 
 priv fn verify_no_symlink(path: str) -> bool needs { std.sys.Fs } fails { ContentError } {
@@ -117,7 +123,7 @@ priv fn validate_safe_target(node_path: str, raw_target: str) -> str fails { Con
     if clean.is_empty() { return "" }
     if !is_safe_rel_path(clean) { fail .UnsafePath { path: clean } }
     let stripped = strip_leading_dot_slash(clean)
-    if stripped.is_empty() { fail .MissingTarget { path: node_path.clone(), target: raw_target.clone() } }
+    if stripped.is_empty() || stripped == "." { fail .MissingTarget { path: node_path.clone(), target: raw_target.clone() } }
     stripped
 }
 
@@ -131,7 +137,7 @@ priv fn link_exists(graph: SiteGraph, node_dir: str, rel_target: str) -> bool {
     if graph.path_index.contains(rel_target) || graph.assets.contains(rel_target) { return true }
     let local = join_path(node_dir, rel_target)
     if graph.path_index.contains(local) || graph.assets.contains(local) { return true }
-    if !rel_target.ends_with(".md") {
+    if !is_markdown_path(rel_target) {
         if graph.path_index.contains("${rel_target}.md") { return true }
         if graph.path_index.contains("${local}.md") { return true }
     }
@@ -192,6 +198,7 @@ priv fn load_content_node(content_dir: str, rel_path: str) -> ContentNode needs 
 }
 
 /// Builds a validated in-memory site graph from `content_dir` and `assets_dir`.
+/// Matches Markdown files ASCII-case-insensitively (`.md`, `.MD`, etc.), consistent with MCP media audit.
 /// Refuses symlinks, traversal paths, invalid frontmatter, duplicate slugs, and missing targets.
 pub fn build_site_graph(content_dir: str, assets_dir: str) -> SiteGraph needs { std.sys.Fs } fails { ContentError } {
     if !is_safe_rel_path(content_dir) { fail .UnsafePath { path: content_dir.clone() } }
@@ -207,7 +214,7 @@ pub fn build_site_graph(content_dir: str, assets_dir: str) -> SiteGraph needs { 
     let slug_index = Map.new<str, u64>()
     let path_index = Map.new<str, u64>()
     for rel_path in content_files {
-        if rel_path.ends_with(".md") {
+        if is_markdown_path(rel_path) {
             let node = load_content_node(content_dir, rel_path)?
             let slug = node.frontmatter.slug.clone()
             if slug_index.contains(slug) {
@@ -230,6 +237,7 @@ pub fn build_site_graph(content_dir: str, assets_dir: str) -> SiteGraph needs { 
 }
 
 /// Returns the number of content nodes indexed in the graph.
+/// Retained as a read-only `SiteGraph` library/test accessor (not called by CLI paths directly; covered in `content_tests.blood`).
 pub fn node_count(graph: SiteGraph) -> u64 { graph.nodes.len() }
 
 /// Looks up a content node by its unique frontmatter slug.
@@ -239,12 +247,14 @@ pub fn find_by_slug(graph: SiteGraph, slug: str) -> Option<view ContentNode> {
 }
 
 /// Looks up a content node by its relative path inside `content_dir`.
+/// Retained as a read-only `SiteGraph` library/test accessor (not called by CLI paths directly; covered in `content_tests.blood`).
 pub fn find_by_path(graph: SiteGraph, rel_path: str) -> Option<view ContentNode> {
     let .Some(idx) = graph.path_index.lookup(rel_path) else { return .None }
     graph.nodes.get_view(idx)
 }
 
 /// Returns the slugs of all nodes with `status == Published`, in deterministic path order.
+/// Retained as a read-only `SiteGraph` library/test accessor (not called by CLI paths directly; covered in `content_tests.blood`).
 pub fn published_slugs(graph: SiteGraph) -> Vec<str> {
     let out = Vec.new<str>()
     for node in graph.nodes {
