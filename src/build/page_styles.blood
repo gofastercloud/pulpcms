@@ -87,7 +87,8 @@ pub fn layout_stylesheet() -> str {
     out.finish()
 }
 
-priv fn is_html_ws(b: u8) -> bool {
+/// Returns true when `b` is ASCII HTML whitespace (space, tab, LF, or CR).
+pub fn is_html_ws(b: u8) -> bool {
     b == 32 || b == 9 || b == 10 || b == 13
 }
 
@@ -101,7 +102,8 @@ priv fn is_img_open(low: str, pos: u64) -> bool {
     is_html_ws(nx) || nx == 62 || nx == 47
 }
 
-priv fn find_tag_end(html: str, start: u64) -> u64 {
+/// Returns the index of the closing `>` for an HTML tag starting at `start`, ignoring quoted `>`.
+pub fn find_tag_end(html: str, start: u64) -> u64 {
     let quote: u8 = 0
     let i = start
     while i < html.len() {
@@ -118,16 +120,46 @@ priv fn find_tag_end(html: str, start: u64) -> u64 {
     html.len()
 }
 
-priv fn has_attr_ci(low_tag: str, attr: str) -> bool {
-    let pos: u64 = 0
-    while pos + attr.len() < low_tag.len() {
-        let idx = try { std.text.find_from(low_tag, attr, pos)? } catch { _ => return false }
-        let ok_before = idx == 0 || is_html_ws(low_tag.byte(idx - 1)) || low_tag.byte(idx - 1) == 47
-        let after = idx + attr.len()
-        if ok_before && after < low_tag.len() && low_tag.byte(after) == 61 { return true }
-        pos = after
+priv fn is_attr_name_end(b: u8) -> bool {
+    is_html_ws(b) || b == 61 || b == 47 || b == 62
+}
+
+priv fn skip_attr_value(tag: str, start: u64) -> u64 {
+    let i = start
+    while i < tag.len() && is_html_ws(tag.byte(i)) { i = i + 1 }
+    if i >= tag.len() { return i }
+    let q = tag.byte(i)
+    if q == 34 || q == 39 {
+        let end = std.text.find_byte_in(tag, i + 1, tag.len(), q)
+        return if end < tag.len() { end + 1 } else { tag.len() }
     }
-    false
+    while i < tag.len() && !is_html_ws(tag.byte(i)) && tag.byte(i) != 62 {
+        if tag.byte(i) == 47 && i + 1 < tag.len() && tag.byte(i + 1) == 62 { break }
+        i = i + 1
+    }
+    i
+}
+
+priv fn find_attr_value_start(low_tag: str, attr: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < low_tag.len() {
+        while i < low_tag.len() && (is_html_ws(low_tag.byte(i)) || low_tag.byte(i) == 47) { i = i + 1 }
+        if i >= low_tag.len() || low_tag.byte(i) == 62 { return .None }
+        let name_start = i
+        while i < low_tag.len() && !is_attr_name_end(low_tag.byte(i)) { i = i + 1 }
+        let name_end = i
+        while i < low_tag.len() && is_html_ws(low_tag.byte(i)) { i = i + 1 }
+        let has_eq = i < low_tag.len() && low_tag.byte(i) == 61
+        let val_pos = if has_eq { i + 1 } else { i }
+        let name = try { std.text.from_utf8_slice(low_tag[name_start..name_end])? } catch { _ => "" }
+        if name == attr && has_eq { return .Some(val_pos) }
+        if has_eq { i = skip_attr_value(low_tag, val_pos) }
+    }
+    .None
+}
+
+priv fn has_attr_ci(low_tag: str, attr: str) -> bool {
+    find_attr_value_start(low_tag, attr) is .Some(_)
 }
 
 priv fn read_attr_value(raw_tag: str, start: u64) -> Option<str> {
@@ -140,24 +172,16 @@ priv fn read_attr_value(raw_tag: str, start: u64) -> Option<str> {
         return try { .Some(std.text.from_utf8_slice(raw_tag[i + 1..end])?) } catch { _ => .None }
     }
     let vs = i
-    while i < raw_tag.len() && !is_html_ws(raw_tag.byte(i)) && raw_tag.byte(i) != 62 && raw_tag.byte(i) != 47 {
+    while i < raw_tag.len() && !is_html_ws(raw_tag.byte(i)) && raw_tag.byte(i) != 62 {
+        if raw_tag.byte(i) == 47 && i + 1 < raw_tag.len() && raw_tag.byte(i + 1) == 62 { break }
         i = i + 1
     }
     try { .Some(std.text.from_utf8_slice(raw_tag[vs..i])?) } catch { _ => .None }
 }
 
 priv fn extract_attr_ci(raw_tag: str, low_tag: str, attr: str) -> Option<str> {
-    let pos: u64 = 0
-    while pos + attr.len() < low_tag.len() {
-        let idx = try { std.text.find_from(low_tag, attr, pos)? } catch { _ => return .None }
-        let ok_before = idx == 0 || is_html_ws(low_tag.byte(idx - 1)) || low_tag.byte(idx - 1) == 47
-        let after = idx + attr.len()
-        if ok_before && after < low_tag.len() && low_tag.byte(after) == 61 {
-            return read_attr_value(raw_tag, after + 1)
-        }
-        pos = after
-    }
-    .None
+    let .Some(val_pos) = find_attr_value_start(low_tag, attr) else { return .None }
+    read_attr_value(raw_tag, val_pos)
 }
 
 priv fn normalise_img_key(src: str) -> str {
@@ -247,6 +271,7 @@ pub fn enhance_img_tags_with_dims(html: str, dims: Map<str, (u64, u64)>) -> str 
 }
 
 /// Injects `decoding="async"` onto compiled `<img>` elements that omit an explicit `decoding` attribute.
+/// Retained for compatibility with `src/build/build_tests.blood` until tests call `enhance_img_tags_with_dims`.
 pub fn enhance_img_tags(html: str) -> str {
     enhance_img_tags_with_dims(html, Map.new<str, (u64, u64)>())
 }
@@ -304,7 +329,8 @@ priv fn map_repo_path(root: str, path: str) -> str fails { std.sys.IoError } {
     if root.ends_with("/") { "${root}${path}" } else { "${root}/${path}" }
 }
 
-/// Filesystem layer confining all relative path operations (including `lstat` via `stat`) to `root`.
+/// Filesystem layer confining all relative path operations to `root`.
+/// `std.sys.Fs.lstat` is a stdlib wrapper over `stat`, so overriding `stat` confines `lstat` calls.
 pub layer RepoRootFs(root: str): std.sys.Fs needs { std.sys.Fs } {
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
         std.sys.Fs.read(map_repo_path(root, path)?)?

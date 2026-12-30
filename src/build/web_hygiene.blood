@@ -240,23 +240,19 @@ pub fn render_webmanifest(
     out.push_line("  \"display\": \"${json_esc(display)}\",")
     out.push_line("  \"theme_color\": \"${json_esc(theme_col)}\",")
     out.push_line("  \"background_color\": \"${json_esc(bg_col)}\",")
-    out.push_str("  \"icons\": [")
-    let has_icon = false
+    out.push_line("  \"icons\": [")
     if !cfg.icon_192.is_empty() {
-        out.push_str("\n    {\"src\": \"${json_esc(cfg.icon_192)}\", \"sizes\": \"192x192\", \"type\": \"image/png\"}")
-        has_icon = true
+        out.push_str("    {\"src\": \"${json_esc(cfg.icon_192)}\", \"sizes\": \"192x192\", \"type\": \"image/png\"}")
+        if !cfg.icon_512.is_empty() { out.push_str(",") }
+        out.push_line("")
     }
     if !cfg.icon_512.is_empty() {
-        if has_icon { out.push_str(",") }
-        out.push_str("\n    {\"src\": \"${json_esc(cfg.icon_512)}\", \"sizes\": \"512x512\", \"type\": \"image/png\"}")
-        has_icon = true
+        out.push_line("    {\"src\": \"${json_esc(cfg.icon_512)}\", \"sizes\": \"512x512\", \"type\": \"image/png\"}")
     }
-    if !has_icon {
-        out.push_str("\n    {\"src\": \"/favicon.svg\", \"sizes\": \"any\", \"type\": \"image/svg+xml\"}")
-        has_icon = true
+    if cfg.icon_192.is_empty() && cfg.icon_512.is_empty() {
+        out.push_line("    {\"src\": \"/favicon.svg\", \"sizes\": \"any\", \"type\": \"image/svg+xml\"}")
     }
-    if has_icon { out.push_str("\n  ") }
-    out.push_line("]")
+    out.push_line("  ]")
     out.push_line("}")
     out.finish()
 }
@@ -360,6 +356,7 @@ priv fn apply_headers_kv(mut cfg: HeadersConfig, key: str, move val: str, line: 
 }
 
 priv fn apply_manifest_kv(mut cfg: WebManifestConfig, key: str, move val: str, line: u64) fails { BuildError } {
+    require_single_line("manifest", key, val, line)?
     if key == "name" { cfg.name = val }
     else if key == "short_name" { cfg.short_name = val }
     else if key == "description" { cfg.description = val }
@@ -373,6 +370,7 @@ priv fn apply_manifest_kv(mut cfg: WebManifestConfig, key: str, move val: str, l
 }
 
 priv fn apply_feed_kv(mut cfg: FeedConfig, key: str, val: str, line: u64) fails { BuildError } {
+    require_single_line("feed", key, val, line)?
     if key == "title" { cfg.title = val.clone() }
     else if key == "description" { cfg.description = val.clone() }
     else if key == "language" { cfg.language = val.clone() }

@@ -224,7 +224,10 @@ priv fn emit_hygiene_suite(
     write_output_file(out_dir, "llms-full.txt", render_llms_full_txt(site, nodes), mut emitted)?
     write_output_file(out_dir, ".well-known/security.txt", render_security_txt(site, hygiene.security)?, mut emitted)?
     let headers_txt = match read_site_override(site_dir, "_headers")? {
-        .Some(ov) => ov,
+        .Some(ov) => {
+            validate_site_headers(ov)?
+            ov
+        }
         .None => render_headers(hygiene.headers)?,
     }
     write_output_file(out_dir, "_headers", headers_txt, mut emitted)?

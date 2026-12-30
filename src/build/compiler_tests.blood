@@ -342,3 +342,98 @@ test "fails closed on CRLF header injection unknown hygiene keys symlinks and tr
         assert(e_trav == "ok")
     }
 }
+
+test "validate_site_headers rejects malformed injected and unsafe site _headers overrides" {
+    validate_site_headers("/*\n  # comment\n  X-Custom: ok\n\n/assets/*\n  Cache-Control: public, max-age=60\r\n")?
+    let bad_cases = [
+        "",
+        "   \n# only comment\n",
+        "  X-Orphan: 1\n",
+        "/*\n",
+        "/*\n  X-Ok: 1\n/empty/*\n",
+        "/*\n  X-Bad Name: 1\n",
+        "/*\n  X-Empty:   \n",
+        "/*\n  X-A: 1\nX-Injected: 2\n",
+        "/*\n  X-A: 1\rX-Injected: 2\n",
+        "/*\n  X-A: 1\u{0000}bad\n",
+        "/*\n  ! X-Frame-Options\n",
+        "/*\n  Cross-Origin-Opener-Policy: unsafe-none\n",
+        "/*\n  Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'\n",
+    ]
+    for raw in bad_cases {
+        let failed = try { validate_site_headers(raw)?; false } catch { e => {
+            assert(e is BuildError.InvalidConfig { section: "site_override", key: "_headers", .. })
+            true
+        }}
+        assert(failed)
+    }
+}
+
+test "rejects duplicate hygiene sections keys aliases and malformed quoted values" {
+    let bad_toml = [
+        "[robots]\nai_policy = \"allow\"\n[robots]\ninclude_sitemap = false\n",
+        "[robots]\nai_policy = \"allow\"\nai_policy = \"disallow\"\n",
+        "[manifest]\ntheme_colour = \"#111111\"\ntheme_color = \"#222222\"\n",
+        "[manifest]\nname = \"a\"b\"\n",
+        "[manifest]\nname = \"trail\\\"\n",
+        "[manifest]\nname = 'a'b'\n",
+        "[manifest]\nname = \"bad\nline\"\n",
+    ]
+    for raw in bad_toml {
+        let failed = try { let _ = extract_hygiene_config(raw)?; false } catch { e => {
+            assert(e is BuildError.InvalidConfig { .. })
+            true
+        }}
+        assert(failed)
+    }
+    let (_, cfg) = extract_hygiene_config("[manifest]\nname = \"Safe \\\"Site\\\"\"\nicon_192 = \"/i192.png\"\n")?
+    assert(cfg.manifest.name == "Safe \"Site\"")
+    let wm = render_webmanifest(sample_site(), pulpcms.design.TokenSet {}, cfg.manifest)
+    assert(wm.contains("/i192.png"))
+}
+
+test "enhance_img_tags_with_dims ignores attributes inside quoted values" {
+    let dims = Map.new<str, (u64, u64)>()
+    dims.insert("real.png", (320, 240))
+    let out = enhance_img_tags_with_dims(
+        "<img alt=\"foo width=1 height=2 src=fake.png\" src=\"real.png\" />",
+        dims,
+    )
+    assert(out == "<img alt=\"foo width=1 height=2 src=fake.png\" src=\"real.png\" width=\"320\" height=\"240\" decoding=\"async\" />")
+    let spaced = enhance_img_tags_with_dims("<img src = 'real.png' width = \"100\" alt='x'>", dims)
+    assert(spaced == "<img src = 'real.png' width = \"100\" alt='x' height=\"240\" decoding=\"async\">")
+    let unquoted = enhance_img_tags_with_dims("<img src=real.png alt=x/>", dims)
+    assert(unquoted == "<img src=real.png alt=x width=\"320\" height=\"240\" decoding=\"async\" />")
+}
+
+test "inject_eyebrow_above_h1 skips comments pre script style and code blocks" {
+    let html = "<!-- <h1>Fake</h1> -->\n<pre><code><h1>Also fake</h1></code></pre>\n<script>\"<h1>no</h1>\"</script>\n<style>/* <h1>no</h1> */</style>\n<h10>no</h10>\n<h1>Real</h1>"
+    let out = inject_eyebrow_above_h1(html, "Guide")
+    assert(out.contains("<p class=\"pulp-eyebrow\">Guide</p>\n<h1>Real</h1>"))
+    assert(out.contains("<pre><code><h1>Also fake</h1></code></pre>"))
+    let unclosed = inject_eyebrow_above_h1("<!-- <h1>Trap</h1>", "Top")
+    assert(unclosed.starts_with("<p class=\"pulp-eyebrow\">Top</p>\n<!--"))
+    let unclosed_pre = inject_eyebrow_above_h1("<pre><h1>Trap</h1>", "Top")
+    assert(unclosed_pre.starts_with("<p class=\"pulp-eyebrow\">Top</p>\n<pre>"))
+}
+
+test "RepoRootFs confines relative lstat and detects symlinks inside root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.Fs.make_dir_all("/decoy")?
+        std.sys.write_text("/repo/sub/real.txt", "repo-data")?
+        std.sys.write_text("/decoy/sub_decoy.txt", "decoy")?
+        std.sys.Fs.symlink("/repo/sub/real.txt", "/repo/sub/link.txt")?
+        std.sys.write_text("/secret.txt", "outside")?
+        provide { RepoRootFs("/repo") } {
+            assert(std.sys.Fs.lstat("sub/real.txt")?.kind == std.sys.FileKind.File)
+            assert(std.sys.Fs.lstat("sub/link.txt")?.kind == std.sys.FileKind.Symlink)
+            let miss = try { let _ = std.sys.Fs.lstat("sub_decoy.txt")?; false } catch { _ => true }
+            assert(miss)
+            let esc = try { let _ = std.sys.Fs.lstat("../secret.txt")?; false } catch { _ => true }
+            assert(esc)
+            let abs = try { let _ = std.sys.Fs.lstat("/secret.txt")?; false } catch { _ => true }
+            assert(abs)
+        }
+    }
+}
