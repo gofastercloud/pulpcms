@@ -183,6 +183,8 @@ test "executes consolidated MCP tools end-to-end on MemFs and refuses unsafe pat
 
         let (e_gate, t_gate) = extract_tool_text(call_tool_json("4", "pulp_gate", "{\"output_dir\":\"dist\",\"lighthouse_min\":70,\"slop_max\":30}"))
         assert(!e_gate)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_gate)).bool_or("passed", false)?)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_gate)).u64_or("errors", 99)? == 0)
         assert(std.json.Cursor.new(std.bytes.of_str(t_gate)).u64_or("lighthouse_composite", 0)? >= 70)
 
         let (e_slop, t_slop) = extract_tool_text(call_tool_json("5", "pulp_slop_check", "{\"text\":\"Clean static sites load quickly and remain easy to audit.\",\"slop_max\":20}"))

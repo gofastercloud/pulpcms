@@ -268,10 +268,25 @@ pub fn resolve_cloudflare_env(cfg: CloudflareConfig) -> (str, str) needs { std.s
     (token, acct)
 }
 
-priv fn build_wrangler_command(bin: str, args: [str], token: str, account_id: str) -> std.sys.Command {
+priv const INHERITED_WRANGLER_ENV: [str; 6] = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+]
+
+priv fn build_wrangler_command(bin: str, args: [str], token: str, account_id: str) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command(bin)
     for a in args { std.sys.arg(mut cmd, a) }
     let env_list = Vec.new<str>()
+    for key in INHERITED_WRANGLER_ENV {
+        match std.sys.Env.var(key) {
+            .Some(v) => if !v.is_empty() && !has_control_byte(v) { env_list.push("${key}=${v}") },
+            .None => (),
+        }
+    }
     env_list.push("CLOUDFLARE_API_TOKEN=${token}")
     if !account_id.is_empty() { env_list.push("CLOUDFLARE_ACCOUNT_ID=${account_id}") }
     cmd.env = .Some(env_list)

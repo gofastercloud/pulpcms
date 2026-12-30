@@ -253,7 +253,7 @@ priv fn tool_build(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
 
 priv fn tool_gate(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
     let output_dir = match req_str_arg(c, "output_dir") { .Ok(v) => v, .Err(e) => return err_result(e) }
-    let now_iso = match opt_str_arg(c, "now_iso", "2026-12-30") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let now_iso = match opt_str_arg(c, "now_iso", "2026-12-30T00:00:00Z") { .Ok(v) => v, .Err(e) => return err_result(e) }
     let lh_min = match opt_u64_arg(c, "lighthouse_min", 90) { .Ok(v) => v, .Err(e) => return err_result(e) }
     let slop_max = match opt_u64_arg(c, "slop_max", 20) { .Ok(v) => v, .Err(e) => return err_result(e) }
     let require_aaa = match opt_bool_arg(c, "require_aaa", false) { .Ok(v) => v, .Err(e) => return err_result(e) }

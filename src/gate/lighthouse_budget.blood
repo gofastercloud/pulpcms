@@ -266,35 +266,64 @@ priv fn read_safe_text(root: str, rel: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text(join_gate_path(root, rel))? } catch { _ => "" }
 }
 
-/// Audits a compiled site output directory for web hygiene, AI discovery, a11y, SEO, links, and CSS contrast.
-pub fn audit_output_dir(output_dir: str, now_iso: str, require_aaa: bool) -> GateReport needs { std.sys.Fs } {
-    let out = Vec.new<GateFinding>()
+priv fn file_byte_len(root: str, rel: str) -> u64 needs { std.sys.Fs } {
+    if !pulpcms.content.is_safe_rel_path(rel) { return 0 }
+    try { let st = std.sys.Fs.lstat(join_gate_path(root, rel))?; if st.kind == std.sys.FileKind.File { st.len } else { 0 } } catch { _ => 0 }
+}
+
+// Single directory walk collecting audit findings, lstat byte sizes, HTML metrics, and slop prose.
+// Uses lstat().len so binary assets (MP4, images, fonts) are never read into memory.
+priv fn scan_output_dir(
+    output_dir: str, now_iso: str, require_aaa: bool, do_audit: bool, do_metrics: bool, do_slop: bool,
+) -> (Vec<GateFinding>, [u64; 8], bool, str) needs { std.sys.Fs } {
+    let out = Vec.new<GateFinding>(); let sizes: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let missing_vp = false; let prose = std.text.Builder.new()
     if !pulpcms.content.is_safe_rel_path(output_dir) {
-        push_f(mut out, .Hygiene, .Error, output_dir, "unsafe-path", "unsafe output directory path")
-        return summarise_findings(move out)
+        if do_audit { push_f(mut out, .Hygiene, .Error, output_dir, "unsafe-path", "unsafe output directory path") }
+        return (out, sizes, missing_vp, "")
     }
-    let files = Vec.new<str>()
-    collect_output_files(output_dir, "", mut files, mut out)
+    let files = Vec.new<str>(); collect_output_files(output_dir, "", mut files, mut out)
     let known = Set.new<str>()
-    for f in files { let _ = known.insert(f.clone()) }
-    audit_robots_txt(read_safe_text(output_dir, "robots.txt"), mut out)
-    audit_sitemap_xml(read_safe_text(output_dir, "sitemap.xml"), mut out)
-    audit_llms_files(read_safe_text(output_dir, "llms.txt"), read_safe_text(output_dir, "llms-full.txt"), mut out)
-    audit_security_txt(read_safe_text(output_dir, ".well-known/security.txt"), now_iso, mut out)
-    audit_headers(read_safe_text(output_dir, "_headers"), mut out)
-    audit_feed_xml(read_safe_text(output_dir, "feed.xml"), mut out)
-    audit_webmanifest(read_safe_text(output_dir, "manifest.webmanifest"), mut out)
-    audit_404_html(read_safe_text(output_dir, "404.html"), mut out)
+    if do_audit {
+        for f in files { let _ = known.insert(f.clone()) }
+        audit_robots_txt(read_safe_text(output_dir, "robots.txt"), mut out)
+        audit_sitemap_xml(read_safe_text(output_dir, "sitemap.xml"), mut out)
+        audit_llms_files(read_safe_text(output_dir, "llms.txt"), read_safe_text(output_dir, "llms-full.txt"), mut out)
+        audit_security_txt(read_safe_text(output_dir, ".well-known/security.txt"), now_iso, mut out)
+        audit_headers(read_safe_text(output_dir, "_headers"), mut out)
+        audit_feed_xml(read_safe_text(output_dir, "feed.xml"), mut out)
+        audit_webmanifest(read_safe_text(output_dir, "manifest.webmanifest"), mut out)
+        audit_404_html(read_safe_text(output_dir, "404.html"), mut out)
+    }
     for rel in files {
         let low = std.text.ascii_lower_str(rel)
+        let bytes = if do_metrics { file_byte_len(output_dir, rel) } else { 0 }
+        sizes[4] = sizes[4] + bytes
         if low.ends_with(".html") {
-            audit_html_page(rel, read_safe_text(output_dir, rel), known, require_aaa, mut out)
-        } else if low.ends_with(".css") {
-            for issue in audit_css_contrast(rel, read_safe_text(output_dir, rel), require_aaa) {
-                push_f(mut out, .Contrast, .Error, rel, "wcag-contrast", "${issue.selector} (${issue.fg} on ${issue.bg}) fails contrast")
+            let html = read_safe_text(output_dir, rel)
+            if do_audit { audit_html_page(rel, html, known, require_aaa, mut out) }
+            if do_metrics {
+                sizes[0] = sizes[0] + bytes; sizes[5] = sizes[5] + count_dom_elements(html)
+                sizes[7] = sizes[7] + count_images_missing_dims(html); sizes[6] = sizes[6] + count_blocking_scripts(html)
+                if !std.text.ascii_lower_str(html).contains("name=\"viewport\"") { missing_vp = true }
             }
-        }
+            if do_slop && low != "404.html" { let body = strip_html_to_text(html); if !body.is_empty() { prose.push_line(body) } }
+        } else if low.ends_with(".css") {
+            sizes[1] = sizes[1] + bytes
+            if do_audit {
+                for issue in audit_css_contrast(rel, read_safe_text(output_dir, rel), require_aaa) {
+                    push_f(mut out, .Contrast, .Error, rel, "wcag-contrast", "${issue.selector} (${issue.fg} on ${issue.bg}) fails contrast")
+                }
+            }
+        } else if low.ends_with(".js") || low.ends_with(".mjs") { sizes[2] = sizes[2] + bytes }
+        else if is_image_ext(low) { sizes[3] = sizes[3] + bytes }
     }
+    (out, sizes, missing_vp, prose.finish())
+}
+
+/// Audits a compiled site output directory for web hygiene, AI discovery, a11y, SEO, links, and CSS contrast.
+pub fn audit_output_dir(output_dir: str, now_iso: str, require_aaa: bool) -> GateReport needs { std.sys.Fs } {
+    let (out, _, _, _) = scan_output_dir(output_dir, now_iso, require_aaa, true, false, false)
     summarise_findings(move out)
 }
 
@@ -377,32 +406,13 @@ priv fn check_perf_budgets(
     perf
 }
 
-/// Computes static Lighthouse category scores and enforces CWV/payload budgets over `output_dir`.
-pub fn score_output_dir(output_dir: str, budget: BudgetConfig, audit: GateReport) -> LighthouseScores needs { std.sys.Fs } {
+priv fn finish_lighthouse(
+    output_dir: str, budget: BudgetConfig, audit: GateReport, sizes: [u64; 8], missing_vp: bool,
+) -> LighthouseScores {
     let findings = Vec.new<GateFinding>()
-    let files = Vec.new<str>()
-    let ignore = Vec.new<GateFinding>()
-    if pulpcms.content.is_safe_rel_path(output_dir) { collect_output_files(output_dir, "", mut files, mut ignore) }
-    let sizes: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
-    let miss_dims: u64 = 0
-    let missing_vp = false
-    for rel in files {
-        let low = std.text.ascii_lower_str(rel)
-        let bytes = try { std.sys.Fs.read(join_gate_path(output_dir, rel))?.len() } catch { _ => 0 }
-        sizes[4] = sizes[4] + bytes
-        if low.ends_with(".html") {
-            sizes[0] = sizes[0] + bytes
-            let html = read_safe_text(output_dir, rel)
-            sizes[5] = sizes[5] + count_dom_elements(html)
-            miss_dims = miss_dims + count_images_missing_dims(html)
-            sizes[6] = sizes[6] + count_blocking_scripts(html)
-            if !std.text.ascii_lower_str(html).contains("name=\"viewport\"") { missing_vp = true }
-        } else if low.ends_with(".css") { sizes[1] = sizes[1] + bytes }
-        else if low.ends_with(".js") || low.ends_with(".mjs") { sizes[2] = sizes[2] + bytes }
-        else if is_image_ext(low) { sizes[3] = sizes[3] + bytes }
-    }
-    let cwv = estimate_cwv(sizes[0], sizes[1], sizes[2], sizes[3], miss_dims, sizes[6])
-    let perf = check_perf_budgets(output_dir, budget, cwv, sizes, mut findings)
+    let base: [u64; 7] = [sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6]]
+    let cwv = estimate_cwv(sizes[0], sizes[1], sizes[2], sizes[3], sizes[7], sizes[6])
+    let perf = check_perf_budgets(output_dir, budget, cwv, base, mut findings)
     let a11y: u64 = 100; let bp: u64 = if missing_vp { 85 } else { 100 }; let seo: u64 = 100
     for f in audit.findings {
         let pen: u64 = if f.severity == Severity.Error { 15 } else { 5 }
@@ -413,32 +423,27 @@ pub fn score_output_dir(output_dir: str, budget: BudgetConfig, audit: GateReport
     LighthouseScores {
         performance: perf, accessibility: a11y, best_practices: bp, seo, composite, cwv,
         html_bytes: sizes[0], css_bytes: sizes[1], js_bytes: sizes[2], image_bytes: sizes[3], total_bytes: sizes[4],
-        dom_elements: sizes[5], images_missing_dims: miss_dims, blocking_scripts: sizes[6], passed, findings,
+        dom_elements: sizes[5], images_missing_dims: sizes[7], blocking_scripts: sizes[6], passed, findings,
     }
+}
+
+/// Computes static Lighthouse category scores and enforces CWV/payload budgets over `output_dir`.
+pub fn score_output_dir(output_dir: str, budget: BudgetConfig, audit: GateReport) -> LighthouseScores needs { std.sys.Fs } {
+    let (_, sizes, missing_vp, _) = scan_output_dir(output_dir, "", false, false, true, false)
+    finish_lighthouse(output_dir, budget, audit, sizes, missing_vp)
 }
 
 /// Runs the full deterministic quality gate suite (a11y, SEO, web hygiene, Lighthouse, and SlopTotal) on `output_dir`.
 pub fn evaluate_site_gates(
     output_dir: str, gates: pulpcms.config.GatesConfig, budget: BudgetConfig, now_iso: str, require_aaa: bool,
 ) -> SiteGateSummary needs { std.sys.Fs } {
-    let audit = audit_output_dir(output_dir, now_iso, require_aaa)
+    let (out, sizes, missing_vp, prose) = scan_output_dir(output_dir, now_iso, require_aaa, true, true, true)
+    let audit = summarise_findings(move out)
     let eff = BudgetConfig {
-        max_html_bytes: budget.max_html_bytes, max_css_bytes: budget.max_css_bytes, max_js_bytes: budget.max_js_bytes,
-        max_image_bytes: budget.max_image_bytes, max_total_bytes: budget.max_total_bytes, max_dom_elements: budget.max_dom_elements,
-        max_lcp_ms: budget.max_lcp_ms, max_cls_milli: budget.max_cls_milli, max_inp_ms: budget.max_inp_ms, min_score: gates.lighthouse_min,
+        max_html_bytes: budget.max_html_bytes, max_css_bytes: budget.max_css_bytes, max_js_bytes: budget.max_js_bytes, max_image_bytes: budget.max_image_bytes, max_total_bytes: budget.max_total_bytes,
+        max_dom_elements: budget.max_dom_elements, max_lcp_ms: budget.max_lcp_ms, max_cls_milli: budget.max_cls_milli, max_inp_ms: budget.max_inp_ms, min_score: gates.lighthouse_min,
     }
-    let lighthouse = score_output_dir(output_dir, eff, audit)
-    let prose = std.text.Builder.new()
-    let files = Vec.new<str>()
-    let ignore = Vec.new<GateFinding>()
-    if pulpcms.content.is_safe_rel_path(output_dir) { collect_output_files(output_dir, "", mut files, mut ignore) }
-    for rel in files {
-        let low = std.text.ascii_lower_str(rel)
-        if low.ends_with(".html") && low != "404.html" {
-            let body = strip_html_to_text(read_safe_text(output_dir, rel))
-            if !body.is_empty() { prose.push_line(body) }
-        }
-    }
-    let slop = analyse_slop(prose.finish(), gates.slop_max)
+    let lighthouse = finish_lighthouse(output_dir, eff, audit, sizes, missing_vp)
+    let slop = analyse_slop(prose, gates.slop_max)
     SiteGateSummary { passed: (!gates.a11y && !gates.seo || audit.passed) && lighthouse.passed && slop.passed, audit, lighthouse, slop }
 }
