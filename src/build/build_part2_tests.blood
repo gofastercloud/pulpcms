@@ -1,0 +1,266 @@
+namespace pulpcms.build
+
+fn make_png_bytes(width: u64, height: u64) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    // PNG signature
+    b.push(137); b.push(80); b.push(78); b.push(71)
+    b.push(13); b.push(10); b.push(26); b.push(10)
+    // IHDR length (13)
+    b.push(0); b.push(0); b.push(0); b.push(13)
+    // IHDR tag
+    b.push(73); b.push(72); b.push(68); b.push(82)
+    // Width (big-endian u32)
+    b.push(((width >> 24) & 255).to_u8())
+    b.push(((width >> 16) & 255).to_u8())
+    b.push(((width >> 8) & 255).to_u8())
+    b.push((width & 255).to_u8())
+    // Height (big-endian u32)
+    b.push(((height >> 24) & 255).to_u8())
+    b.push(((height >> 16) & 255).to_u8())
+    b.push(((height >> 8) & 255).to_u8())
+    b.push((height & 255).to_u8())
+    // Bit depth, colour type, compression, filter, interlace
+    b.push(8); b.push(6); b.push(0); b.push(0); b.push(0)
+    b
+}
+
+fn make_jpeg_bytes(width: u64, height: u64) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    // SOI
+    b.push(255); b.push(216)
+    // APP0 segment (length 4)
+    b.push(255); b.push(224); b.push(0); b.push(4); b.push(0); b.push(0)
+    // SOF0 marker (0xFF 0xC0), length 11
+    b.push(255); b.push(192); b.push(0); b.push(11)
+    // Sample precision
+    b.push(8)
+    // Height (big-endian u16)
+    b.push(((height >> 8) & 255).to_u8())
+    b.push((height & 255).to_u8())
+    // Width (big-endian u16)
+    b.push(((width >> 8) & 255).to_u8())
+    b.push((width & 255).to_u8())
+    // Components placeholder
+    b.push(1); b.push(1); b.push(17); b.push(0)
+    // EOI
+    b.push(255); b.push(217)
+    b
+}
+
+fn extract_css_href(html: str) -> str {
+    let needle = "<link rel=\"stylesheet\" href=\""
+    let start = try { std.text.find_from(html, needle, 0)? } catch { _ => return "" }
+    let val_start = start + needle.len()
+    let end = std.text.find_byte_in(html, val_start, html.len(), 34)
+    try { std.text.from_utf8_slice(html[val_start..end])? } catch { _ => "" }
+}
+
+test "dedupes doubled title suffixes across separators and case" {
+    assert(format_page_title("Guide", "Border Squirrel") == "Guide | Border Squirrel")
+    assert(format_page_title("Border Squirrel", "Border Squirrel") == "Border Squirrel")
+    assert(format_page_title("Guide | Border Squirrel", "Border Squirrel") == "Guide | Border Squirrel")
+    assert(format_page_title("Guide | border squirrel", "Border Squirrel") == "Guide | border squirrel")
+    assert(format_page_title("Guide - Border Squirrel", "Border Squirrel") == "Guide - Border Squirrel")
+    assert(format_page_title("Guide — Border Squirrel", "Border Squirrel") == "Guide — Border Squirrel")
+    assert(format_page_title("Guide – Border Squirrel", "Border Squirrel") == "Guide – Border Squirrel")
+    assert(format_page_title("Guide · Border Squirrel", "Border Squirrel") == "Guide · Border Squirrel")
+    assert(format_page_title("Guide: Border Squirrel", "Border Squirrel") == "Guide: Border Squirrel")
+    assert(format_page_title("Guide", "") == "Guide")
+    assert(format_page_title("", "Border Squirrel") == "Border Squirrel")
+}
+
+test "parses frontmatter eyebrow and injects it directly above h1 with escaping" {
+    let doc = "---\ntitle: Launch\nslug: index\ndate: 2026-12-30\nstatus: published\neyebrow: Release <0.2>\ndescription: Test.\n---\n\n# Launch Day\n\nBody.\n"
+    let parsed = pulpcms.content.parse_frontmatter(doc)?
+    assert(parsed.frontmatter.eyebrow == "Release <0.2>")
+
+    let injected = inject_eyebrow_above_h1("<p>Intro</p>\n<h1 id=\"top\">Title</h1>\n", "Release <0.2>")
+    let pos_eb = try { std.text.find_from(injected, "<p class=\"pulp-eyebrow\">Release &lt;0.2&gt;</p>", 0)? } catch { _ => 9999 }
+    let pos_h1 = try { std.text.find_from(injected, "<h1 id=\"top\">Title</h1>", 0)? } catch { _ => 0 }
+    assert(pos_eb < pos_h1)
+    assert(injected.starts_with("<p>Intro</p>\n"))
+
+    let no_h1 = inject_eyebrow_above_h1("<p>Only prose</p>", "Note")
+    assert(no_h1.starts_with("<p class=\"pulp-eyebrow\">Note</p>\n<p>Only prose</p>"))
+    assert(inject_eyebrow_above_h1("<h1>Plain</h1>", "   ") == "<h1>Plain</h1>")
+}
+
+test "emits skip link main-content external hashed css and drops inline style and unsafe-inline" {
+    let manifest_raw = "[sites.main]\ntitle = \"Pulp Demo\"\nbase_url = \"https://demo.example\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n"
+    let home_md = "---\ntitle: Home | Pulp Demo\nslug: index\ndate: 2026-12-30\nstatus: published\neyebrow: Field Notes\ndescription: Hygiene regression.\n---\n# Home\n\nHello world.\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("content/index.md", home_md)?
+        let report = compile_site(manifest, "main", HygieneConfig {})?
+        assert(report.pages_written == 1)
+        let html = std.sys.Fs.read_text("dist/index.html")?
+        assert(html.contains("<title>Home | Pulp Demo</title>"))
+        assert(!html.contains("Pulp Demo | Pulp Demo"))
+        assert(html.contains("<p class=\"pulp-eyebrow\">Field Notes</p>\n<h1"))
+        assert(html.contains("<a class=\"pulp-skip-link\" href=\"#main-content\">Skip to content</a>"))
+        assert(html.contains("<main id=\"main-content\">"))
+        assert(!html.contains("<style>"))
+        let href = extract_css_href(html)
+        assert(href.starts_with("/assets/pulp."))
+        assert(href.ends_with(".css"))
+        assert(href.len() == 25)
+        let rel = try { std.text.from_utf8_slice(href[1..href.len()])? } catch { _ => "" }
+        let css = std.sys.Fs.read_text("dist/${rel}")?
+        assert(css.contains(":root {"))
+        assert(css.contains(".pulp-skip-link"))
+        assert(css.contains(".pulp-eyebrow"))
+        let expected_sha8 = sha8_hex(css)
+        assert(href == "/assets/pulp.${expected_sha8}.css")
+
+        let headers = std.sys.Fs.read_text("dist/_headers")?
+        assert(!headers.contains("'unsafe-inline'"))
+        assert(headers.contains("style-src 'self'"))
+        assert(headers.contains("connect-src 'self'"))
+        assert(headers.contains("Cross-Origin-Opener-Policy: same-origin"))
+        assert(headers.contains("Cross-Origin-Resource-Policy: same-origin"))
+    }
+}
+
+test "auto-emits font-face rules and preload links for woff2 fonts" {
+    let manifest_raw = "[sites.main]\ntitle = \"Type Site\"\nbase_url = \"https://type.example\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n"
+    let home_md = "---\ntitle: Fonts\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Font test.\n---\n# Fonts\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("assets/fonts")?
+        std.sys.write_text("content/index.md", home_md)?
+        std.sys.write_text("assets/fonts/inter-var.woff2", "WOFF2A")?
+        std.sys.write_text("assets/fonts/space-grotesk-bold-italic.woff2", "WOFF2B")?
+        let report = compile_site(manifest, "main", HygieneConfig {})?
+        assert(report.assets_copied == 2)
+        let html = std.sys.Fs.read_text("dist/index.html")?
+        assert(html.contains("<link rel=\"preload\" href=\"/fonts/inter-var.woff2\" as=\"font\" type=\"font/woff2\" crossorigin />"))
+        assert(html.contains("<link rel=\"preload\" href=\"/fonts/space-grotesk-bold-italic.woff2\" as=\"font\" type=\"font/woff2\" crossorigin />"))
+        let href = extract_css_href(html)
+        let rel = try { std.text.from_utf8_slice(href[1..href.len()])? } catch { _ => "" }
+        let css = std.sys.Fs.read_text("dist/${rel}")?
+        assert(css.contains("@font-face {"))
+        assert(css.contains("font-family: \"Inter\";"))
+        assert(css.contains("font-weight: 100 900;"))
+        assert(css.contains("font-family: \"Space Grotesk\";"))
+        assert(css.contains("font-weight: 700;"))
+        assert(css.contains("font-style: italic;"))
+        assert(css.contains("font-display: swap;"))
+    }
+}
+
+test "emits default favicon svg and valid ico and preserves custom favicons" {
+    let manifest_raw = "[sites.main]\ntitle = \"Iconic\"\nbase_url = \"https://iconic.example\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n"
+    let home_md = "---\ntitle: Iconic\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Icon test.\n---\n# Iconic\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("content/index.md", home_md)?
+        let _ = compile_site(manifest, "main", HygieneConfig {})?
+        let svg = std.sys.Fs.read_text("dist/favicon.svg")?
+        assert(svg.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""))
+        assert(svg.contains(">I</text>"))
+        let ico = std.sys.Fs.read("dist/favicon.ico")?
+        assert(ico.len() == 1150)
+        assert(ico[0] == 0)
+        assert(ico[1] == 0)
+        assert(ico[2] == 1)
+        assert(ico[3] == 0)
+        assert(ico[6] == 16)
+        assert(ico[7] == 16)
+        let wm = std.sys.Fs.read_text("dist/manifest.webmanifest")?
+        assert(wm.contains("\"src\": \"/favicon.svg\""))
+
+        std.sys.write_text("assets/favicon.svg", "<svg>custom</svg>")?
+        let _ = compile_site(manifest, "main", HygieneConfig {})?
+        assert(std.sys.Fs.read_text("dist/favicon.svg")? == "<svg>custom</svg>")
+    }
+}
+
+test "sniffs png and jpeg dimensions and injects width height without overwriting explicit attrs" {
+    let png = make_png_bytes(1200, 630)
+    let jpg = make_jpeg_bytes(800, 450)
+    assert(sniff_png_dims(png) == .Some((1200, 630)))
+    assert(sniff_jpeg_dims(jpg) == .Some((800, 450)))
+    assert(sniff_image_dims(png) == .Some((1200, 630)))
+    assert(sniff_image_dims(jpg) == .Some((800, 450)))
+    assert(sniff_image_dims("PNGDATA") == .None)
+    assert(sniff_jpeg_dims(make_jpeg_bytes(0, 100)) == .None)
+
+    let dims = Map.new<str, (u64, u64)>()
+    dims.insert("hero.png", (1200, 630))
+    dims.insert("photo.jpg", (800, 450))
+    let enhanced = enhance_img_tags_with_dims(
+        "<img src=\"/hero.png\" alt=\"Hero\" /><img src=\"./photo.jpg\" width=\"400\" alt=\"Photo\"><img src=\"hero.png\" width=\"10\" height=\"20\" decoding=\"sync\" alt=\"Fix\">",
+        dims,
+    )
+    assert(enhanced.contains("<img src=\"/hero.png\" alt=\"Hero\" width=\"1200\" height=\"630\" decoding=\"async\" />"))
+    assert(enhanced.contains("<img src=\"./photo.jpg\" width=\"400\" alt=\"Photo\" height=\"450\" decoding=\"async\">"))
+    assert(enhanced.contains("<img src=\"hero.png\" width=\"10\" height=\"20\" decoding=\"sync\" alt=\"Fix\">"))
+}
+
+test "emits asset-manifest json and honours per-site headers and redirects overrides" {
+    let manifest_raw = "[sites.docs]\ntitle = \"Docs\"\nbase_url = \"https://docs.example\"\ncontent_dir = \"sites/docs/content\"\noutput_dir = \"sites/docs/dist\"\nassets_dir = \"sites/docs/assets\"\n"
+    let home_md = "---\ntitle: Docs\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Docs.\n---\n# Docs\n\n![Shot](shot.png)\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("sites/docs/content")?
+        std.sys.Fs.make_dir_all("sites/docs/assets/fonts")?
+        std.sys.write_text("sites/docs/content/index.md", home_md)?
+        let shot = make_png_bytes(640, 360)
+        std.sys.Fs.write("sites/docs/assets/shot.png", shot)?
+        std.sys.write_text("sites/docs/assets/fonts/inter-regular.woff2", "WOFF2")?
+        std.sys.write_text("sites/docs/_headers", "/*\n  X-Custom-Site: docs-only\n")?
+        std.sys.write_text("sites/docs/_redirects", "/old /new 301\n")?
+
+        let report = compile_site(manifest, "docs", HygieneConfig {})?
+        assert(report.pages_written == 1)
+        assert(report.assets_copied == 2)
+
+        let html = std.sys.Fs.read_text("sites/docs/dist/index.html")?
+        assert(html.contains("width=\"640\" height=\"360\" decoding=\"async\""))
+
+        let headers = std.sys.Fs.read_text("sites/docs/dist/_headers")?
+        assert(headers == "/*\n  X-Custom-Site: docs-only\n")
+        let redirects = std.sys.Fs.read_text("sites/docs/dist/_redirects")?
+        assert(redirects == "/old /new 301\n")
+
+        let am = std.sys.Fs.read_text("sites/docs/dist/asset-manifest.json")?
+        assert(am.contains("\"css\": \"/assets/pulp."))
+        assert(am.contains("\"css_sha256\": \""))
+        assert(am.contains("\"/fonts/inter-regular.woff2\""))
+        assert(am.contains("\"/favicon.svg\""))
+        assert(am.contains("\"/favicon.ico\""))
+        assert(am.contains("\"shot.png\": {\"sha256\": \""))
+        assert(am.contains("\"width\": 640, \"height\": 360"))
+    }
+}
+
+test "refuses symlinked or nul-containing per-site headers and redirects overrides" {
+    let manifest_raw = "[sites.docs]\ntitle = \"Docs\"\nbase_url = \"https://docs.example\"\ncontent_dir = \"sites/docs/content\"\noutput_dir = \"sites/docs/dist\"\nassets_dir = \"sites/docs/assets\"\n"
+    let home_md = "---\ntitle: Docs\nslug: index\ndate: 2026-12-30\nstatus: published\ndescription: Docs.\n---\n# Docs\n"
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("sites/docs/content")?
+        std.sys.Fs.make_dir_all("sites/docs/assets")?
+        std.sys.write_text("sites/docs/content/index.md", home_md)?
+        std.sys.write_text("secret_headers", "/*\n  X-Leak: bad\n")?
+        std.sys.Fs.symlink("secret_headers", "sites/docs/_headers")?
+        let e_sym_hdr = try { let _ = compile_site(manifest, "docs", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.SymlinkRefused { path: "sites/docs/_headers" })
+            "ok"
+        }}
+        assert(e_sym_hdr == "ok")
+
+        std.sys.Fs.remove("sites/docs/_headers")?
+        std.sys.write_text("sites/docs/_redirects", "/a /b\u{0000} 301\n")?
+        let e_nul_redir = try { let _ = compile_site(manifest, "docs", HygieneConfig {})?; "bad" } catch { e => {
+            assert(e is BuildError.InvalidConfig { section: "site_override", key: "_redirects", .. })
+            "ok"
+        }}
+        assert(e_nul_redir == "ok")
+    }
+}

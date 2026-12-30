@@ -390,7 +390,22 @@ priv fn audit_json_ld_blocks(page_rel: str, html: str, mut out: Vec<GateFinding>
     }
 }
 
+priv fn audit_title_dedupe(page_rel: str, html: str, mut out: Vec<GateFinding>) {
+    let start = find_substr_ci(html, "<title>", 0)
+    let end = find_substr_ci(html, "</title>", if start < html.len() { start + 7 } else { html.len() })
+    if end >= html.len() { return () }
+    let parts = Vec.new<str>()
+    for p in std.text.split(std.text.trim(slice_str(html, start + 7, end)), "|") {
+        let t = std.text.ascii_lower_str(std.text.trim(p))
+        if !t.is_empty() { parts.push(t) }
+    }
+    if parts.len() >= 2 && parts[parts.len() - 1] == parts[parts.len() - 2] {
+        push_f(mut out, .Seo, .Warning, page_rel, "title-duplicate-suffix", "page <title> repeats its trailing suffix")
+    }
+}
+
 priv fn audit_seo_meta(page_rel: str, html: str, mut out: Vec<GateFinding>) {
+    audit_title_dedupe(page_rel, html, mut out)
     let metas = for_each_tag_open(html, "meta")
     if !has_meta_attr(metas, "name", "description") { push_f(mut out, .Seo, .Error, page_rel, "meta-description", "missing <meta name=\"description\">") }
     let has_can = false

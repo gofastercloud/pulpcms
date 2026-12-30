@@ -354,6 +354,8 @@ pub fn render_seo_head(
     out.push_line("  <link rel=\"canonical\" href=\"${esc_html(url)}\" />")
     out.push_line("  <link rel=\"alternate\" type=\"application/rss+xml\" title=\"${esc_html(site.title)}\" href=\"${esc_html(base)}/feed.xml\" />")
     out.push_line("  <link rel=\"manifest\" href=\"/manifest.webmanifest\" />")
+    out.push_line("  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\" />")
+    out.push_line("  <link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\" />")
     out.push_line("  <meta property=\"og:type\" content=\"${og_type}\" />")
     out.push_line("  <meta property=\"og:site_name\" content=\"${esc_html(site.title)}\" />")
     out.push_line("  <meta property=\"og:title\" content=\"${esc_html(fm.title)}\" />")
@@ -368,18 +370,23 @@ pub fn render_seo_head(
     out.finish()
 }
 
-/// Renders a complete semantic HTML5 page with SEO metadata, design tokens, layout CSS, optional `custom_css`, and escaped JSON-LD.
-pub fn render_full_page_html_with_css(
+/// Renders a complete semantic HTML5 page referencing an external hashed stylesheet, font preloads,
+/// skip-link, `<main id="main-content">`, eyebrow above `<h1>`, and dimension-annotated `<img>` tags.
+pub fn render_full_page_html_with_assets(
     site: pulpcms.config.SiteConfig,
-    tokens: pulpcms.design.TokenSet,
     node: pulpcms.content.ContentNode,
-    custom_css: str,
+    css_href: str,
+    font_preloads_html: str,
+    img_dims: Map<str, (u64, u64)>,
 ) -> str {
     let fm = node.frontmatter
     let lang = if fm.locale.is_empty() { "en-AU" } else { fm.locale.clone() }
     let desc_fb = summary_for_node(node)
     let json_ld = render_page_json_ld(site, fm, desc_fb)
     let seo_head = render_seo_head(site, fm, desc_fb)
+    let full_title = format_page_title(fm.title, site.title)
+    let enhanced = enhance_img_tags_with_dims(node.html, img_dims)
+    let body = inject_eyebrow_above_h1(enhanced, fm.eyebrow)
 
     let out = std.text.Builder.new()
     out.push_line("<!doctype html>")
@@ -387,36 +394,22 @@ pub fn render_full_page_html_with_css(
     out.push_line("<head>")
     out.push_line("  <meta charset=\"utf-8\" />")
     out.push_line("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />")
-    out.push_line("  <title>${esc_html(fm.title)} | ${esc_html(site.title)}</title>")
+    out.push_line("  <title>${esc_html(full_title)}</title>")
     out.push_str(seo_head)
-    out.push_line("  <style>")
-    out.push_str(pulpcms.design.tokens_to_css(tokens))
-    out.push_str(layout_stylesheet())
-    if !custom_css.is_empty() {
-        out.push_str(custom_css)
-        if !custom_css.ends_with("\n") { out.push_line("") }
-    }
-    out.push_line("  </style>")
+    out.push_str(font_preloads_html)
+    out.push_line("  <link rel=\"stylesheet\" href=\"${esc_html(css_href)}\" />")
     out.push_line("  <script type=\"application/ld+json\">${json_ld}</script>")
     out.push_line("</head>")
     out.push_line("<body>")
+    out.push_line("<a class=\"pulp-skip-link\" href=\"#main-content\">Skip to content</a>")
     out.push_line("<header><nav aria-label=\"Site\"><a href=\"/\">${esc_html(site.title)}</a></nav></header>")
-    out.push_line("<main>")
+    out.push_line("<main id=\"main-content\">")
     out.push_line("<article>")
-    out.push_str(enhance_img_tags(node.html))
+    out.push_str(body)
     out.push_line("</article>")
     out.push_line("</main>")
     out.push_line("<footer><p>${esc_html(site.title)}</p></footer>")
     out.push_line("</body>")
     out.push_line("</html>")
     out.finish()
-}
-
-/// Renders a complete semantic HTML5 page with SEO metadata, design tokens, layout CSS, and escaped JSON-LD.
-pub fn render_full_page_html(
-    site: pulpcms.config.SiteConfig,
-    tokens: pulpcms.design.TokenSet,
-    node: pulpcms.content.ContentNode,
-) -> str {
-    render_full_page_html_with_css(site, tokens, node, "")
 }

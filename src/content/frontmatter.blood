@@ -17,6 +17,7 @@ pub struct Frontmatter {
     date: str,
     status: ContentStatus,
     description: str = "",
+    eyebrow: str = "",
     author: str = "",
     tags: Vec<str> = Vec.new(),
     canonical_url: str = "",
@@ -325,6 +326,7 @@ priv fn apply_field(
         fm.date = val
     } else if field == "status" { fm.status = parse_status(val, line)? }
     else if field == "description" { fm.description = val }
+    else if field == "eyebrow" { fm.eyebrow = val }
     else if field == "author" { fm.author = val }
     else if field == "canonical_url" {
         if !val.is_empty() && !is_http_url(val) {

@@ -80,11 +80,17 @@ Internal notes.
         assert(report.output_dir == "dist")
         assert(report.pages_written == 2)
         assert(report.assets_copied == 1)
-        assert(report.hygiene_files_written == 9)
+        assert(report.hygiene_files_written == 13)
 
         let index_html = std.sys.Fs.read_text("dist/index.html")?
         assert(index_html.contains("<!doctype html>"))
         assert(index_html.contains("<html lang=\"en-AU\">"))
+        assert(!index_html.contains("<style>"))
+        assert(index_html.contains("<link rel=\"stylesheet\" href=\"/assets/pulp."))
+        assert(index_html.contains("class=\"pulp-skip-link\" href=\"#main-content\""))
+        assert(index_html.contains("<main id=\"main-content\">"))
+        assert(index_html.contains("<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\" />"))
+        assert(index_html.contains("<link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\" />"))
         assert(index_html.contains("<link rel=\"canonical\" href=\"https://bordersquirrel.example/\" />"))
         assert(index_html.contains("<meta property=\"og:type\" content=\"website\" />"))
         assert(index_html.contains("<meta property=\"og:title\" content=\"Welcome Home\" />"))
@@ -138,6 +144,10 @@ Internal notes.
 
         let headers = std.sys.Fs.read_text("dist/_headers")?
         assert(headers.contains("Content-Security-Policy: default-src 'self'"))
+        assert(!headers.contains("'unsafe-inline'"))
+        assert(headers.contains("connect-src 'self'"))
+        assert(headers.contains("Cross-Origin-Opener-Policy: same-origin"))
+        assert(headers.contains("Cross-Origin-Resource-Policy: same-origin"))
         assert(headers.contains("Strict-Transport-Security: max-age=31536000; includeSubDomains; preload"))
         assert(headers.contains("X-Content-Type-Options: nosniff"))
         assert(headers.contains("Referrer-Policy: strict-origin-when-cross-origin"))
@@ -258,7 +268,7 @@ max_items = 10
         let reports = run_build_from_file("pulp.toml", "")?
         assert(reports.len() == 1)
         assert(reports[0].site_id == "docs")
-        assert(reports[0].hygiene_files_written == 10)
+        assert(reports[0].hygiene_files_written == 14)
 
         let robots = std.sys.Fs.read_text("docs_dist/robots.txt")?
         assert(robots.contains("Disallow: /admin/"))

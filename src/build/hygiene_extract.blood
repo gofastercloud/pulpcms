@@ -1,0 +1,164 @@
+namespace pulpcms.build
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        if in_double {
+            if escaped { escaped = false }
+            else if ch == 92 { escaped = true }
+            else if ch == 34 { in_double = false }
+        } else if in_single {
+            if ch == 39 { in_single = false }
+        } else if ch == 34 {
+            in_double = true
+        } else if ch == 39 {
+            in_single = true
+        } else if ch == 35 {
+            return try { std.text.from_utf8_slice(line[0..i])? } catch { _ => "" }
+        }
+    }
+    line.clone()
+}
+
+priv fn decode_hygiene_escape(esc: u8, section: str, key: str, raw: str, line: u64) -> u8 fails { BuildError } {
+    match esc {
+        34 => 34,
+        92 => 92,
+        110 => 10,
+        114 => 13,
+        116 => 9,
+        _ => fail .InvalidConfig { section: section.clone(), key: key.clone(), value: raw.clone(), line },
+    }
+}
+
+priv fn unquote_hygiene_val(raw: str, section: str, key: str, line: u64) -> str fails { BuildError } {
+    let t = std.text.trim(raw)
+    if t.is_empty() { return "" }
+    let first = t.byte(0)
+    if first != 34 && first != 39 { return t }
+    if t.len() < 2 || t.byte(t.len() - 1) != first {
+        fail .InvalidConfig { section: section.clone(), key: key.clone(), value: t, line }
+    }
+    let inner = try { std.text.from_utf8_slice(t[1..t.len() - 1])? } catch {
+        _ => fail .InvalidConfig { section: section.clone(), key: key.clone(), value: t, line }
+    }
+    if first == 39 { return inner }
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == 92 && i + 1 < inner.len() {
+            out.push_byte(decode_hygiene_escape(inner.byte(i + 1), section, key, t, line)?)
+            i = i + 2
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.finish()
+}
+
+priv fn parse_hygiene_header(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") { return .None }
+    let inner = try { std.text.from_utf8_slice(trimmed[1..trimmed.len() - 1])? } catch { _ => return .None }
+    .Some(std.text.trim(inner))
+}
+
+priv fn apply_hygiene_line(
+    mut cfg: HygieneConfig,
+    section: str,
+    trimmed: str,
+    line_num: u64,
+) fails { BuildError } {
+    let eq = std.text.find_byte_in(trimmed, 0, trimmed.len(), 61)
+    if eq >= trimmed.len() {
+        fail .InvalidConfig { section: section.clone(), key: "", value: trimmed.clone(), line: line_num }
+    }
+    let key = std.text.trim(try { std.text.from_utf8_slice(trimmed[0..eq])? } catch { _ => "" })
+    let raw_val = std.text.trim(try { std.text.from_utf8_slice(trimmed[eq + 1..trimmed.len()])? } catch { _ => "" })
+    if key.is_empty() {
+        fail .InvalidConfig { section: section.clone(), key: "", value: trimmed.clone(), line: line_num }
+    }
+    let val = unquote_hygiene_val(raw_val, section, key, line_num)?
+    apply_hygiene_kv(mut cfg, section, key, move val, line_num)?
+}
+
+/// Extracts optional `[robots]`, `[security]`, `[headers]`, `[manifest]`, and `[feed]` sections
+/// from a `pulp.toml` document while leaving all standard sections intact for strict parsing.
+pub fn extract_hygiene_config(toml_text: str) -> (str, HygieneConfig) fails { BuildError } {
+    let cfg = HygieneConfig {}
+    let core = std.text.Builder.new()
+    let active_section = ""
+    let line_num: u64 = 0
+
+    for raw_line in std.text.lines(toml_text) {
+        line_num = line_num + 1
+        let trimmed = std.text.trim(strip_toml_comment(raw_line))
+        match parse_hygiene_header(trimmed) {
+            .Some(header) => {
+                if is_hygiene_section(header) {
+                    active_section = header
+                    continue
+                }
+                active_section = ""
+                core.push_line(raw_line)
+            }
+            .None => {
+                if active_section.is_empty() {
+                    core.push_line(raw_line)
+                } else if !trimmed.is_empty() {
+                    apply_hygiene_line(mut cfg, active_section, trimmed, line_num)?
+                }
+            }
+        }
+    }
+    (core.finish(), cfg)
+}
+
+priv fn has_site_title_suffix(page_low: str, site_low: str) -> bool {
+    if page_low == site_low { return true }
+    for sep in [" | ", " - ", " — ", " – ", " · ", ": "] {
+        if page_low.ends_with("${sep}${site_low}") { return true }
+    }
+    false
+}
+
+/// Formats a `<title>` value without duplicating the site title suffix.
+pub fn format_page_title(page_title: str, site_title: str) -> str {
+    let pt = std.text.trim(page_title)
+    let st = std.text.trim(site_title)
+    if st.is_empty() { return pt }
+    if pt.is_empty() { return st }
+    if has_site_title_suffix(std.text.ascii_lower_str(pt), std.text.ascii_lower_str(st)) { return pt }
+    "${pt} | ${st}"
+}
+
+priv fn find_first_h1_open(html: str) -> u64 {
+    let low = std.text.ascii_lower_str(html)
+    let pos: u64 = 0
+    while pos + 3 < low.len() {
+        let idx = try { std.text.find_from(low, "<h1", pos)? } catch { _ => return html.len() }
+        let after = idx + 3
+        if after >= low.len() { return html.len() }
+        let nx = low.byte(after)
+        if nx == 62 || nx == 32 || nx == 9 || nx == 10 || nx == 13 || nx == 47 { return idx }
+        pos = after
+    }
+    html.len()
+}
+
+/// Inserts an escaped `<p class="pulp-eyebrow">` directly above the first `<h1>` when present.
+pub fn inject_eyebrow_above_h1(body_html: str, eyebrow: str) -> str {
+    let eb = std.text.trim(eyebrow)
+    if eb.is_empty() { return body_html.clone() }
+    let tag = "<p class=\"pulp-eyebrow\">${pulpcms.content.escape_html(eb)}</p>\n"
+    let h1_pos = find_first_h1_open(body_html)
+    if h1_pos >= body_html.len() { return "${tag}${body_html}" }
+    let raw: [u8] = body_html
+    let head = try { std.text.from_utf8_slice(raw[0..h1_pos])? } catch { _ => "" }
+    let tail = try { std.text.from_utf8_slice(raw[h1_pos..raw.len()])? } catch { _ => body_html.clone() }
+    "${head}${tag}${tail}"
+}

@@ -51,12 +51,14 @@ pub struct SecurityTxtConfig {
 /// Configuration for Cloudflare Workers/Pages `_headers`.
 @derive(Eq, Show)
 pub struct HeadersConfig {
-    csp: str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests",
+    csp: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests",
     hsts: str = "max-age=31536000; includeSubDomains; preload",
     x_content_type_options: str = "nosniff",
     referrer_policy: str = "strict-origin-when-cross-origin",
     permissions_policy: str = "camera=(), microphone=(), geolocation=(), interest-cohort=()",
     x_frame_options: str = "DENY",
+    cross_origin_opener_policy: str = "same-origin",
+    cross_origin_resource_policy: str = "same-origin",
     asset_cache_control: str = "public, max-age=31536000, immutable",
     extra_headers: Vec<(str, str)> = Vec.new(),
 }
@@ -196,6 +198,8 @@ pub fn render_headers(cfg: HeadersConfig) -> str fails { BuildError } {
     push_header(mut out, "Referrer-Policy", cfg.referrer_policy)?
     push_header(mut out, "Permissions-Policy", cfg.permissions_policy)?
     push_header(mut out, "X-Frame-Options", cfg.x_frame_options)?
+    push_header(mut out, "Cross-Origin-Opener-Policy", cfg.cross_origin_opener_policy)?
+    push_header(mut out, "Cross-Origin-Resource-Policy", cfg.cross_origin_resource_policy)?
     for pair in cfg.extra_headers {
         let (k, v) = pair
         require_single_line("headers", k, k, 0)?
@@ -247,23 +251,50 @@ pub fn render_webmanifest(
         out.push_str("\n    {\"src\": \"${json_esc(cfg.icon_512)}\", \"sizes\": \"512x512\", \"type\": \"image/png\"}")
         has_icon = true
     }
+    if !has_icon {
+        out.push_str("\n    {\"src\": \"/favicon.svg\", \"sizes\": \"any\", \"type\": \"image/svg+xml\"}")
+        has_icon = true
+    }
     if has_icon { out.push_str("\n  ") }
     out.push_line("]")
     out.push_line("}")
     out.finish()
 }
 
-/// Renders a semantic, zero-JS `404.html` page styled with the site's resolved design tokens.
+/// Renders a semantic, zero-JS `404.html` page linked to the external hashed stylesheet.
 pub fn render_404_page(
     site: pulpcms.config.SiteConfig,
-    tokens: pulpcms.design.TokenSet,
+    css_href: str,
     lang: str,
 ) -> str {
     let eff_lang = if lang.is_empty() { "en-AU" } else { lang.clone() }
     let esc_title = pulpcms.content.escape_html(site.title)
-    let body = "<section class=\"pulp-error\">\n  <h1>404 — Page not found</h1>\n  <p>The page you requested on ${esc_title} could not be found.</p>\n  <p><a href=\"/\">Return to the home page</a></p>\n</section>\n"
-    let page_title = "404 — Not Found | ${site.title}"
-    pulpcms.design.render_page_shell(page_title, eff_lang, tokens, body, "")
+    let page_title = format_page_title("404 — Not Found", site.title)
+    let out = std.text.Builder.new()
+    out.push_line("<!doctype html>")
+    out.push_line("<html lang=\"${pulpcms.content.escape_html(eff_lang)}\">")
+    out.push_line("<head>")
+    out.push_line("  <meta charset=\"utf-8\" />")
+    out.push_line("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />")
+    out.push_line("  <title>${pulpcms.content.escape_html(page_title)}</title>")
+    out.push_line("  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\" />")
+    out.push_line("  <link rel=\"icon\" href=\"/favicon.ico\" sizes=\"any\" />")
+    out.push_line("  <link rel=\"stylesheet\" href=\"${pulpcms.content.escape_html(css_href)}\" />")
+    out.push_line("</head>")
+    out.push_line("<body>")
+    out.push_line("<a class=\"pulp-skip-link\" href=\"#main-content\">Skip to content</a>")
+    out.push_line("<header><nav aria-label=\"Site\"><a href=\"/\">${esc_title}</a></nav></header>")
+    out.push_line("<main id=\"main-content\">")
+    out.push_line("<section class=\"pulp-error\">")
+    out.push_line("  <h1>404 — Page not found</h1>")
+    out.push_line("  <p>The page you requested on ${esc_title} could not be found.</p>")
+    out.push_line("  <p><a href=\"/\">Return to the home page</a></p>")
+    out.push_line("</section>")
+    out.push_line("</main>")
+    out.push_line("<footer><p>${esc_title}</p></footer>")
+    out.push_line("</body>")
+    out.push_line("</html>")
+    out.finish()
 }
 
 priv fn parse_bool_val(section: str, key: str, val: str, line: u64) -> bool fails { BuildError } {
@@ -322,6 +353,8 @@ priv fn apply_headers_kv(mut cfg: HeadersConfig, key: str, move val: str, line: 
     else if key == "referrer_policy" { cfg.referrer_policy = val }
     else if key == "permissions_policy" { cfg.permissions_policy = val }
     else if key == "x_frame_options" { cfg.x_frame_options = val }
+    else if key == "cross_origin_opener_policy" { cfg.cross_origin_opener_policy = val }
+    else if key == "cross_origin_resource_policy" { cfg.cross_origin_resource_policy = val }
     else if key == "asset_cache_control" { cfg.asset_cache_control = val }
     else { fail .InvalidConfig { section: "headers", key: key.clone(), value: val, line } }
 }

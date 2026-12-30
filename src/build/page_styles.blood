@@ -130,7 +130,75 @@ priv fn has_attr_ci(low_tag: str, attr: str) -> bool {
     false
 }
 
-priv fn write_img_with_decoding(mut out: std.bytes.Bytes, html: str, pos: u64, gt: u64) {
+priv fn read_attr_value(raw_tag: str, start: u64) -> Option<str> {
+    let i = start
+    while i < raw_tag.len() && is_html_ws(raw_tag.byte(i)) { i = i + 1 }
+    if i >= raw_tag.len() { return .None }
+    let q = raw_tag.byte(i)
+    if q == 34 || q == 39 {
+        let end = std.text.find_byte_in(raw_tag, i + 1, raw_tag.len(), q)
+        return try { .Some(std.text.from_utf8_slice(raw_tag[i + 1..end])?) } catch { _ => .None }
+    }
+    let vs = i
+    while i < raw_tag.len() && !is_html_ws(raw_tag.byte(i)) && raw_tag.byte(i) != 62 && raw_tag.byte(i) != 47 {
+        i = i + 1
+    }
+    try { .Some(std.text.from_utf8_slice(raw_tag[vs..i])?) } catch { _ => .None }
+}
+
+priv fn extract_attr_ci(raw_tag: str, low_tag: str, attr: str) -> Option<str> {
+    let pos: u64 = 0
+    while pos + attr.len() < low_tag.len() {
+        let idx = try { std.text.find_from(low_tag, attr, pos)? } catch { _ => return .None }
+        let ok_before = idx == 0 || is_html_ws(low_tag.byte(idx - 1)) || low_tag.byte(idx - 1) == 47
+        let after = idx + attr.len()
+        if ok_before && after < low_tag.len() && low_tag.byte(after) == 61 {
+            return read_attr_value(raw_tag, after + 1)
+        }
+        pos = after
+    }
+    .None
+}
+
+priv fn normalise_img_key(src: str) -> str {
+    let t = std.text.trim(src)
+    let cut = std.text.find_byte_in(t, 0, t.len(), 63)
+    cut = std.text.find_byte_in(t, 0, cut, 35)
+    let clean = try { std.text.from_utf8_slice(t[0..cut])? } catch { _ => t }
+    while clean.starts_with("/") || clean.starts_with("./") {
+        let drop: u64 = if clean.starts_with("./") { 2 } else { 1 }
+        clean = try { std.text.from_utf8_slice(clean[drop..clean.len()])? } catch { _ => break }
+    }
+    clean
+}
+
+priv fn lookup_img_dims(raw_inner: str, low_inner: str, dims: Map<str, (u64, u64)>) -> Option<(u64, u64)> {
+    if dims.is_empty() { return .None }
+    let .Some(src) = extract_attr_ci(raw_inner, low_inner, "src") else { return .None }
+    let key = normalise_img_key(src)
+    if key.is_empty() { return .None }
+    dims.lookup(key)
+}
+
+priv fn push_attr_sep(mut out: std.text.Builder, attr: str) {
+    if out.len() > 0 { out.push_str(" ") }
+    out.push_str(attr)
+}
+
+priv fn build_img_extra_attrs(raw_inner: str, low_inner: str, dims: Map<str, (u64, u64)>) -> str {
+    let add = std.text.Builder.new()
+    match lookup_img_dims(raw_inner, low_inner, dims) {
+        .Some((w, h)) => {
+            if !has_attr_ci(low_inner, "width") { push_attr_sep(mut add, "width=\"${w}\"") }
+            if !has_attr_ci(low_inner, "height") { push_attr_sep(mut add, "height=\"${h}\"") }
+        }
+        .None => (),
+    }
+    if !has_attr_ci(low_inner, "decoding") { push_attr_sep(mut add, "decoding=\"async\"") }
+    add.finish()
+}
+
+priv fn write_img_enhanced(mut out: std.bytes.Bytes, html: str, pos: u64, gt: u64, extra: str) {
     let raw: [u8] = html
     let end = gt
     while end > pos + 4 && is_html_ws(raw[end - 1]) { end = end - 1 }
@@ -138,34 +206,37 @@ priv fn write_img_with_decoding(mut out: std.bytes.Bytes, html: str, pos: u64, g
         let slash = end - 1
         out.push_bytes(raw[pos..slash])
         if slash > pos && !is_html_ws(raw[slash - 1]) { out.push_str(" ") }
-        out.push_str("decoding=\"async\" ")
+        out.push_str(extra)
+        out.push_str(" ")
         out.push_bytes(raw[slash..gt + 1])
     } else {
         out.push_bytes(raw[pos..gt])
-        out.push_str(" decoding=\"async\">")
+        out.push_str(" ")
+        out.push_str(extra)
+        out.push_str(">")
     }
 }
 
-/// Injects `decoding="async"` onto compiled `<img>` elements that omit an explicit `decoding` attribute.
-pub fn enhance_img_tags(html: str) -> str {
+/// Injects known PNG/JPEG `width`/`height` dimensions and `decoding="async"` onto `<img>` tags
+/// without overwriting any explicitly declared attributes.
+pub fn enhance_img_tags_with_dims(html: str, dims: Map<str, (u64, u64)>) -> str {
     let low = std.text.ascii_lower_str(html)
     let raw: [u8] = html
-    let out = std.bytes.Bytes.with_capacity(html.len() + 32)
+    let out = std.bytes.Bytes.with_capacity(html.len() + 64)
     let copied: u64 = 0
     let pos: u64 = 0
     while pos < low.len() {
         let lt = std.text.find_byte_in(low, pos, low.len(), 60)
         if lt >= low.len() { break }
-        if !is_img_open(low, lt) {
-            pos = lt + 1
-            continue
-        }
+        if !is_img_open(low, lt) { pos = lt + 1; continue }
         let gt = find_tag_end(html, lt + 4)
         if gt >= html.len() { break }
-        let inner = try { std.text.from_utf8_slice(low[lt + 4..gt])? } catch { _ => "" }
-        if !has_attr_ci(inner, "decoding") {
+        let raw_inner = try { std.text.from_utf8_slice(raw[lt + 4..gt])? } catch { _ => "" }
+        let low_inner = try { std.text.from_utf8_slice(low[lt + 4..gt])? } catch { _ => "" }
+        let extra = build_img_extra_attrs(raw_inner, low_inner, dims)
+        if !extra.is_empty() {
             out.push_bytes(raw[copied..lt])
-            write_img_with_decoding(mut out, html, lt, gt)
+            write_img_enhanced(mut out, html, lt, gt, extra)
             copied = gt + 1
         }
         pos = gt + 1
@@ -173,6 +244,11 @@ pub fn enhance_img_tags(html: str) -> str {
     if copied == 0 { return html.clone() }
     out.push_bytes(raw[copied..raw.len()])
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => html.clone() }
+}
+
+/// Injects `decoding="async"` onto compiled `<img>` elements that omit an explicit `decoding` attribute.
+pub fn enhance_img_tags(html: str) -> str {
+    enhance_img_tags_with_dims(html, Map.new<str, (u64, u64)>())
 }
 
 /// Validates and splits `manifest_path` into `(repo_root, rel_manifest)`.

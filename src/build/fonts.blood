@@ -1,0 +1,271 @@
+namespace pulpcms.build
+
+/// Metadata derived from a discovered self-hosted `.woff2` font asset.
+@derive(Eq, Show)
+pub struct FontAsset {
+    rel_path: str,
+    href: str,
+    family: str,
+    weight: str,
+    style: str,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48 && b <= 57)
+}
+
+priv fn to_upper_ascii(b: u8) -> u8 {
+    if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+priv fn font_stem_from_rel(rel_path: str) -> str {
+    let last_slash: u64 = 0
+    let has_slash = false
+    for i in 0..rel_path.len() {
+        if rel_path.byte(i) == 47 { last_slash = i; has_slash = true }
+    }
+    let start = if has_slash { last_slash + 1 } else { 0 }
+    let file = try { std.text.from_utf8_slice(rel_path[start..rel_path.len()])? } catch { _ => rel_path.clone() }
+    if file.len() > 6 && std.text.ascii_lower_str(file).ends_with(".woff2") {
+        return try { std.text.from_utf8_slice(file[0..file.len() - 6])? } catch { _ => file }
+    }
+    file
+}
+
+priv fn split_font_tokens(stem: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        if b == 45 || b == 95 || b == 32 || b == 46 {
+            if cur.len() > 0 {
+                let tok = try { std.bytes.Bytes.into_str(move cur)? } catch { _ => "" }
+                if !tok.is_empty() { out.push(tok) }
+                cur = std.bytes.Bytes.new()
+            }
+        } else if is_ascii_alnum(b) {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 {
+        let tok = try { std.bytes.Bytes.into_str(move cur)? } catch { _ => "" }
+        if !tok.is_empty() { out.push(tok) }
+    }
+    out
+}
+
+priv fn title_case_word(word: str) -> str {
+    if word.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(word.len())
+    out.push_byte(to_upper_ascii(word.byte(0)))
+    let i: u64 = 1
+    while i < word.len() {
+        out.push_byte(word.byte(i))
+        i = i + 1
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => word.clone() }
+}
+
+priv fn weight_for_token(low: str) -> Option<str> {
+    match low {
+        "var" | "variable" | "vf" => .Some("100 900"),
+        "100" | "thin" => .Some("100"),
+        "200" | "extralight" | "ultralight" => .Some("200"),
+        "300" | "light" => .Some("300"),
+        "400" | "regular" | "normal" | "book" => .Some("400"),
+        "500" | "medium" => .Some("500"),
+        "600" | "semibold" | "demibold" => .Some("600"),
+        "700" | "bold" => .Some("700"),
+        "800" | "extrabold" | "ultrabold" => .Some("800"),
+        "900" | "black" | "heavy" => .Some("900"),
+        _ => .None,
+    }
+}
+
+priv fn parse_font_metadata(rel_path: str) -> FontAsset {
+    let stem = font_stem_from_rel(rel_path)
+    let tokens = split_font_tokens(stem)
+    let family_parts = Vec.new<str>()
+    let weight = "400"
+    let style = "normal"
+    for tok in tokens {
+        let low = std.text.ascii_lower_str(tok)
+        if low == "italic" || low == "oblique" {
+            style = "italic"
+        } else if low == "roman" || low == "upright" {
+            style = "normal"
+        } else if low == "latin" || low == "webfont" {
+            continue
+        } else {
+            match weight_for_token(low) {
+                .Some(w) => { weight = w }
+                .None => family_parts.push(title_case_word(tok)),
+            }
+        }
+    }
+    let family_buf = std.text.Builder.new()
+    let i: u64 = 0
+    while i < family_parts.len() {
+        if i > 0 { family_buf.push_str(" ") }
+        family_buf.push_str(family_parts[i])
+        i = i + 1
+    }
+    let family = family_buf.finish()
+    if family.is_empty() { family = "PulpFont" }
+    FontAsset {
+        rel_path: rel_path.clone(),
+        href: "/${rel_path}",
+        family,
+        weight,
+        style,
+    }
+}
+
+/// Discovers self-hosted `.woff2` fonts under `fonts/` in deterministic sorted order.
+pub fn discover_woff2_fonts(assets: Set<str>) -> Vec<FontAsset> {
+    let paths = Vec.new<str>()
+    for rel in assets.items_view() {
+        let low = std.text.ascii_lower_str(rel)
+        if low.starts_with("fonts/") && low.ends_with(".woff2") && pulpcms.content.is_safe_rel_path(rel) {
+            paths.push(rel.clone())
+        }
+    }
+    paths.sort()
+    let out = Vec.new<FontAsset>()
+    for rel in paths {
+        out.push(parse_font_metadata(rel))
+    }
+    out
+}
+
+/// Emits CSS `@font-face` declarations for discovered self-hosted `.woff2` fonts.
+pub fn render_font_faces_css(fonts: [FontAsset]) -> str {
+    if fonts.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    for f in fonts {
+        out.push_line("@font-face {")
+        out.push_line("  font-family: \"${f.family}\";")
+        out.push_line("  src: url(\"${f.href}\") format(\"woff2\");")
+        out.push_line("  font-weight: ${f.weight};")
+        out.push_line("  font-style: ${f.style};")
+        out.push_line("  font-display: swap;")
+        out.push_line("}")
+    }
+    out.finish()
+}
+
+/// Emits `<link rel="preload">` tags for discovered self-hosted `.woff2` fonts.
+pub fn render_font_preloads_html(fonts: [FontAsset]) -> str {
+    if fonts.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    for f in fonts {
+        let href = pulpcms.content.escape_html(f.href)
+        out.push_line("  <link rel=\"preload\" href=\"${href}\" as=\"font\" type=\"font/woff2\" crossorigin />")
+    }
+    out.finish()
+}
+
+priv fn monogram_for_title(site_title: str) -> str {
+    for i in 0..site_title.len() {
+        let b = site_title.byte(i)
+        if is_ascii_alnum(b) {
+            let out = std.bytes.Bytes.with_capacity(1)
+            out.push_byte(to_upper_ascii(b))
+            return try { std.bytes.Bytes.into_str(move out)? } catch { _ => "P" }
+        }
+    }
+    "P"
+}
+
+/// Renders a crisp, deterministic default `favicon.svg` styled with the site's accent tokens.
+pub fn render_default_favicon_svg(site_title: str, tokens: pulpcms.design.TokenSet) -> str {
+    let label = pulpcms.content.escape_html(site_title)
+    let letter = monogram_for_title(site_title)
+    let bg = pulpcms.content.escape_html(tokens.colours.accent)
+    let fg = pulpcms.content.escape_html(tokens.colours.accent_ink)
+    let out = std.text.Builder.new()
+    out.push_line("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" role=\"img\" aria-label=\"${label}\">")
+    out.push_line("  <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"${bg}\" />")
+    out.push_line("  <text x=\"50%\" y=\"54%\" dominant-baseline=\"middle\" text-anchor=\"middle\" fill=\"${fg}\" font-family=\"system-ui, sans-serif\" font-size=\"36\" font-weight=\"700\">${letter}</text>")
+    out.push_line("</svg>")
+    out.finish()
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn is_ico_corner(x: u64, y: u64) -> bool {
+    (x == 0 && y == 0) || (x == 15 && y == 0) || (x == 0 && y == 15) || (x == 15 && y == 15)
+}
+
+/// Builds a valid minimal 16x16 32-bit BGRA `favicon.ico` tinted with `tokens.colours.accent`.
+pub fn build_default_favicon_ico(tokens: pulpcms.design.TokenSet) -> Vec<u8> {
+    let rgb = try { pulpcms.design.parse_hex_colour(tokens.colours.accent)? } catch {
+        _ => pulpcms.design.Rgb { r: 29, g: 78, b: 216 }
+    }
+    let bmp_size: u64 = 40 + 16 * 16 * 4 + 16 * 4
+    let out = Vec.new<u8>()
+    // ICONDIR header (6 bytes)
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, 1)
+    push_u16_le(mut out, 1)
+    // ICONDIRENTRY (16 bytes)
+    out.push(16)
+    out.push(16)
+    out.push(0)
+    out.push(0)
+    push_u16_le(mut out, 1)
+    push_u16_le(mut out, 32)
+    push_u32_le(mut out, bmp_size)
+    push_u32_le(mut out, 22)
+    // BITMAPINFOHEADER (40 bytes; height doubled for XOR + AND masks)
+    push_u32_le(mut out, 40)
+    push_u32_le(mut out, 16)
+    push_u32_le(mut out, 32)
+    push_u16_le(mut out, 1)
+    push_u16_le(mut out, 32)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 16 * 16 * 4 + 16 * 4)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    // Bottom-up 16x16 BGRA pixels with transparent rounded corners
+    let y: u64 = 0
+    while y < 16 {
+        let x: u64 = 0
+        while x < 16 {
+            if is_ico_corner(x, y) {
+                out.push(0); out.push(0); out.push(0); out.push(0)
+            } else {
+                out.push(rgb.b); out.push(rgb.g); out.push(rgb.r); out.push(255)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    // 1-bit AND mask (4 bytes per row, 16 rows)
+    let my: u64 = 0
+    while my < 16 {
+        if my == 0 || my == 15 {
+            out.push(128); out.push(1); out.push(0); out.push(0)
+        } else {
+            out.push(0); out.push(0); out.push(0); out.push(0)
+        }
+        my = my + 1
+    }
+    out
+}
