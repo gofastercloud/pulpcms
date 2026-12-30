@@ -1,0 +1,322 @@
+namespace pulpcms.mcp
+
+// Consolidated `pulpcms mcp` stdio JSON-RPC 2.0 server exposing PulpCMS tools,
+// specialist rubric prompts, and read-only specialist JSON resources.
+
+/// MCP protocol revision advertised by `pulpcms mcp`.
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+/// Maximum byte length accepted for a single JSON-RPC stdio line.
+pub const MAX_REQUEST_BYTES: u64 = 1048576
+
+priv const RESOURCE_PREFIX: str = "pulpcms://specialists/"
+priv const PROMPT_PREFIX: str = "specialist-"
+
+priv fn json_rpc_result(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+}
+
+priv fn json_rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    try { out.to_str()? } catch { _ => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}" }
+}
+
+priv fn initialize_result_json() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "protocolVersion", MCP_PROTOCOL_VERSION, false)
+    out.push_str(", \"capabilities\": {\"tools\": {}, \"prompts\": {}, \"resources\": {}}")
+    out.push_str(", \"serverInfo\": {\"name\": \"pulpcms\", \"version\": \"${pulpcms.version()}\"}}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+priv fn prompts_list_result_json() -> str {
+    let packs = pulpcms.specialists.bundled_packs()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"prompts\": [")
+    let i: u64 = 0
+    while i < packs.len() {
+        let p = packs[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "name", "${PROMPT_PREFIX}${p.slug}", false)
+        pulpcms.media.push_json_field(mut out, "description", p.summary, true)
+        out.push_str(", \"arguments\": [{\"name\": \"content\", \"description\": \"Optional Markdown or HTML draft to review\", \"required\": false}]}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"prompts\": []}" }
+}
+
+priv fn prompt_get_result_json(prompt_name: str, draft: str) -> Result<str, (i64, str)> {
+    let slug = try { std.text.strip_prefix(prompt_name, PROMPT_PREFIX)? } catch {
+        _ => return .Err((-32602, "unknown prompt '${prompt_name}'"))
+    }
+    let .Some(pack) = pulpcms.specialists.find_pack(slug) else {
+        return .Err((-32602, "unknown specialist prompt '${prompt_name}'"))
+    }
+    let msg = std.text.Builder.new()
+    msg.push_line(pack.system_prompt)
+    msg.push_line("")
+    msg.push_line("Checklist:")
+    for item in pack.checklist { msg.push_line("- ${item}") }
+    if !std.text.trim(draft).is_empty() {
+        msg.push_line("")
+        msg.push_line("Draft under review:")
+        msg.push_line(draft)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "description", pack.summary, false)
+    out.push_str(", \"messages\": [{\"role\": \"user\", \"content\": {\"type\": \"text\", \"text\": ")
+    std.json.push_str(mut out, msg.finish())
+    out.push_str("}}]}")
+    .Ok(try { out.to_str()? } catch { _ => "{}" })
+}
+
+priv fn resources_list_result_json() -> str {
+    let packs = pulpcms.specialists.bundled_packs()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resources\": [")
+    let i: u64 = 0
+    while i < packs.len() {
+        let p = packs[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "uri", "${RESOURCE_PREFIX}${p.slug}", false)
+        pulpcms.media.push_json_field(mut out, "name", p.title, true)
+        pulpcms.media.push_json_field(mut out, "description", p.summary, true)
+        pulpcms.media.push_json_field(mut out, "mimeType", "application/json", true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"resources\": []}" }
+}
+
+priv fn resource_read_result_json(uri: str) -> Result<str, (i64, str)> {
+    let slug = try { std.text.strip_prefix(uri, RESOURCE_PREFIX)? } catch {
+        _ => return .Err((-32002, "resource not found: '${uri}'"))
+    }
+    let .Some(pack) = pulpcms.specialists.find_pack(slug) else {
+        return .Err((-32002, "resource not found: '${uri}'"))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"contents\": [{")
+    pulpcms.media.push_json_field(mut out, "uri", uri, false)
+    pulpcms.media.push_json_field(mut out, "mimeType", "application/json", true)
+    pulpcms.media.push_json_field(mut out, "text", pulpcms.specialists.pack_to_json(pack), true)
+    out.push_str("}]}")
+    .Ok(try { out.to_str()? } catch { _ => "{\"contents\": []}" })
+}
+
+priv fn extract_id_raw(root: std.json.Cursor) -> Result<Option<str>, str> {
+    let opt = try { root.get_field("id")? } catch { e => return .Err("invalid 'id': ${e}") }
+    let .Some(id_cur) = opt else { return .Ok(.None) }
+    let kind = try { id_cur.kind()? } catch { e => return .Err("invalid 'id': ${e}") }
+    if kind != std.json.Kind.Str && kind != std.json.Kind.Number && kind != std.json.Kind.Null {
+        return .Err("'id' must be a string, number, or null")
+    }
+    let raw = try { std.text.from_utf8_slice(id_cur.raw()?)? } catch {
+        _ => return .Err("invalid UTF-8 in 'id'")
+    }
+    .Ok(.Some(raw))
+}
+
+priv fn handle_tools_call(params_opt: Option<std.json.Cursor>) -> Result<str, (i64, str)> needs { std.sys.Fs } {
+    let .Some(params) = params_opt else { return .Err((-32602, "missing params for tools/call")) }
+    let p_kind = try { params.kind()? } catch { _ => return .Err((-32602, "invalid params")) }
+    if p_kind != std.json.Kind.Object { return .Err((-32602, "params must be a JSON object")) }
+    let name_opt = try { params.opt_str("name")? } catch { _ => return .Err((-32602, "invalid tool name")) }
+    let .Some(tool_name) = name_opt else { return .Err((-32602, "missing required param 'name'")) }
+    let args_json = match (try { params.opt_field("arguments")? } catch { _ => return .Err((-32602, "invalid arguments")) }) {
+        .None => "{}",
+        .Some(ac) => {
+            let ak = try { ac.kind()? } catch { _ => return .Err((-32602, "invalid arguments")) }
+            if ak != std.json.Kind.Object { return .Err((-32602, "params.arguments must be a JSON object")) }
+            try { std.text.from_utf8_slice(ac.raw()?)? } catch { _ => return .Err((-32602, "invalid UTF-8 in arguments")) }
+        }
+    }
+    .Ok(tool_result_json(call_tool(tool_name, args_json)))
+}
+
+priv fn handle_prompts_get(params_opt: Option<std.json.Cursor>) -> Result<str, (i64, str)> {
+    let .Some(params) = params_opt else { return .Err((-32602, "missing params for prompts/get")) }
+    let name_opt = try { params.opt_str("name")? } catch { _ => return .Err((-32602, "invalid prompt name")) }
+    let .Some(prompt_name) = name_opt else { return .Err((-32602, "missing required param 'name'")) }
+    let draft = match (try { params.opt_field("arguments")? } catch { _ => return .Err((-32602, "invalid arguments")) }) {
+        .None => "",
+        .Some(ac) => try { ac.str_or("content", "")? } catch { _ => return .Err((-32602, "invalid prompt argument 'content'")) },
+    }
+    prompt_get_result_json(prompt_name, draft)
+}
+
+priv fn handle_resources_read(params_opt: Option<std.json.Cursor>) -> Result<str, (i64, str)> {
+    let .Some(params) = params_opt else { return .Err((-32602, "missing params for resources/read")) }
+    let uri_opt = try { params.opt_str("uri")? } catch { _ => return .Err((-32602, "invalid resource uri")) }
+    let .Some(uri) = uri_opt else { return .Err((-32602, "missing required param 'uri'")) }
+    resource_read_result_json(uri)
+}
+
+priv fn dispatch_method(method: str, params_opt: Option<std.json.Cursor>) -> Result<str, (i64, str)> needs { std.sys.Fs } {
+    match method {
+        "initialize" => .Ok(initialize_result_json()),
+        "ping" => .Ok("{}"),
+        "tools/list" => .Ok(tools_list_result_json()),
+        "tools/call" => handle_tools_call(params_opt),
+        "prompts/list" => .Ok(prompts_list_result_json()),
+        "prompts/get" => handle_prompts_get(params_opt),
+        "resources/list" => .Ok(resources_list_result_json()),
+        "resources/read" => handle_resources_read(params_opt),
+        _ => .Err((-32601, "method not found: '${method}'")),
+    }
+}
+
+/// Handles a single line-delimited JSON-RPC 2.0 MCP message.
+/// Returns `.None` for blank lines and JSON-RPC notifications.
+pub fn handle_message(raw_line: str) -> Option<str> needs { std.sys.Fs } {
+    if raw_line.len() > MAX_REQUEST_BYTES {
+        return .Some(json_rpc_error("null", -32600, "request exceeds maximum allowed size"))
+    }
+    let line = std.text.trim(raw_line)
+    if line.is_empty() { return .None }
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes)
+    let kind = try { root.kind()? } catch {
+        e => return .Some(json_rpc_error("null", -32700, "parse error: ${e}"))
+    }
+    if kind != std.json.Kind.Object {
+        return .Some(json_rpc_error("null", -32600, "invalid request: expected JSON object"))
+    }
+    let check = std.json.Cursor.new(bytes)
+    try { check.skip_value()? } catch {
+        e => return .Some(json_rpc_error("null", -32700, "parse error: ${e}"))
+    }
+    if !check.at_end() {
+        return .Some(json_rpc_error("null", -32700, "parse error: trailing bytes"))
+    }
+    let id_opt = match extract_id_raw(root) {
+        .Ok(v) => v,
+        .Err(msg) => return .Some(json_rpc_error("null", -32600, msg)),
+    }
+    let id_raw = match id_opt { .Some(r) => r, .None => "null" }
+    let ver_opt = try { root.opt_str("jsonrpc")? } catch {
+        _ => return .Some(json_rpc_error(id_raw, -32600, "invalid 'jsonrpc' field"))
+    }
+    if ver_opt != .Some("2.0") {
+        return .Some(json_rpc_error(id_raw, -32600, "invalid request: jsonrpc must be '2.0'"))
+    }
+    let method_opt = try { root.opt_str("method")? } catch {
+        _ => return .Some(json_rpc_error(id_raw, -32600, "invalid 'method' field"))
+    }
+    let .Some(method) = method_opt else {
+        return .Some(json_rpc_error(id_raw, -32600, "invalid request: missing 'method'"))
+    }
+    if method.starts_with("notifications/") { return .None }
+    if id_opt.is_none() {
+        return .Some(json_rpc_error("null", -32600, "invalid request: missing 'id'"))
+    }
+    let params_opt = try { root.opt_field("params")? } catch {
+        _ => return .Some(json_rpc_error(id_raw, -32602, "invalid 'params' field"))
+    }
+    match dispatch_method(method, params_opt) {
+        .Ok(result_json) => .Some(json_rpc_result(id_raw, result_json)),
+        .Err((code, message)) => .Some(json_rpc_error(id_raw, code, message)),
+    }
+}
+
+/// Processes a newline-delimited batch of JSON-RPC messages and returns newline-delimited responses.
+pub fn serve_stdio_lines(input: str) -> str needs { std.sys.Fs } {
+    let out = std.text.Builder.new()
+    for line in input.lines() {
+        let clean = try { std.text.strip_suffix(line, "\r")? } catch { _ => line }
+        if handle_message(clean) is .Some(resp) {
+            out.push_line(resp)
+        }
+    }
+    out.finish()
+}
+
+priv fn flush_line(line_bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    let end = line_bytes.len()
+    if end > 0 && line_bytes[end - 1] == 13 { end = end - 1 }
+    let line = try { std.text.from_utf8_slice(line_bytes[0..end])? } catch {
+        _ => {
+            let err = "${json_rpc_error("null", -32700, "parse error: invalid UTF-8")}\n"
+            let _ = try { std.sys.Stdio.write_out(err)? } catch { _ => () }
+            return ()
+        }
+    }
+    if handle_message(line) is .Some(resp) {
+        let _ = try { std.sys.Stdio.write_out("${resp}\n")? } catch { _ => () }
+    }
+}
+
+priv fn mcp_usage() -> str {
+    "pulpcms mcp — consolidated stdio MCP server\nUsage: pulpcms mcp [--help]\n"
+}
+
+priv fn emit_oversized_error() needs { std.sys.Stdio } {
+    let err = "${json_rpc_error("null", -32600, "request exceeds maximum allowed size")}\n"
+    let _ = try { std.sys.Stdio.write_out(err)? } catch { _ => () }
+}
+
+priv fn process_stdio_chunk(
+    view: [u8],
+    mut pending: std.bytes.Bytes,
+    dropping_in: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let dropping = dropping_in
+    let i: u64 = 0
+    while i < view.len() {
+        let b = view[i]
+        if b == 10 {
+            if dropping {
+                emit_oversized_error()
+                dropping = false
+            } else {
+                flush_line(pending.view_of())
+            }
+            pending.clear()
+        } else if !dropping {
+            if pending.len() >= MAX_REQUEST_BYTES {
+                dropping = true
+                pending.clear()
+            } else {
+                pending.push_byte(b)
+            }
+        }
+        i = i + 1
+    }
+    dropping
+}
+
+/// CLI entrypoint for `pulpcms mcp`, serving line-delimited JSON-RPC 2.0 over stdio until EOF.
+pub fn run_mcp_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 0 {
+        if args[0] == "--help" || args[0] == "-h" {
+            let _ = try { std.sys.Stdio.write_out(mcp_usage())? } catch { _ => () }
+            return 0
+        }
+        std.sys.Stdio.eprintln("pulpcms mcp: unexpected argument '${args[0]}'")
+        return 2
+    }
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let dropping = false
+    loop {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { _ => return 1 }
+        if n == 0 { break }
+        dropping = process_stdio_chunk(chunk.view_of(), mut pending, dropping)
+    }
+    if dropping {
+        emit_oversized_error()
+    } else if pending.len() > 0 {
+        flush_line(pending.view_of())
+    }
+    0
+}

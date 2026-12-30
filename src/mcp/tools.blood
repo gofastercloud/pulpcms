@@ -1,0 +1,406 @@
+namespace pulpcms.mcp
+
+// Consolidated MCP tool registry, JSON schemas, and fail-closed execution dispatch
+// exposing PulpCMS build, design, gate, slop, media, and specialist rubric workflows.
+
+/// Maximum byte length accepted for a single tool arguments JSON payload.
+pub const MAX_TOOL_INPUT_BYTES: u64 = 1048576
+
+/// Metadata and JSON Schema definition for an MCP tool.
+@derive(Eq, Show)
+pub struct ToolDef {
+    name: str,
+    description: str,
+    input_schema_json: str,
+}
+
+/// Result returned by executing a single MCP tool invocation.
+@derive(Eq, Show)
+pub struct ToolResult {
+    is_error: bool,
+    text: str,
+}
+
+priv fn ok_result(move text: str) -> ToolResult {
+    ToolResult { is_error: false, text }
+}
+
+priv fn err_result(message: str) -> ToolResult {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "error", message, false)
+    out.push_str("}")
+    let text = try { out.to_str()? } catch { _ => "{\"error\":\"serialisation failure\"}" }
+    ToolResult { is_error: true, text }
+}
+
+priv fn def(move name: str, move description: str, move input_schema_json: str) -> ToolDef {
+    ToolDef { name, description, input_schema_json }
+}
+
+/// Returns all consolidated MCP tools exposed by `pulpcms mcp`.
+pub fn list_tools() -> Vec<ToolDef> {
+    let tools = Vec.new<ToolDef>()
+    tools.push(def("pulp_status", "Inspect and validate pulp.toml workspace configuration and site inventory.", "{\"type\":\"object\",\"properties\":{\"config_path\":{\"type\":\"string\",\"description\":\"Safe relative path to pulp.toml (default: pulp.toml)\"}},\"additionalProperties\":false}"))
+    tools.push(def("pulp_design_resolve", "Resolve the effective design system and CSS custom properties for a site.", "{\"type\":\"object\",\"properties\":{\"config_path\":{\"type\":\"string\"},\"site_id\":{\"type\":\"string\"}},\"required\":[\"site_id\"],\"additionalProperties\":false}"))
+    tools.push(def("pulp_build", "Compile one site (or all sites) from pulp.toml with full web-hygiene outputs.", "{\"type\":\"object\",\"properties\":{\"config_path\":{\"type\":\"string\"},\"site_id\":{\"type\":\"string\"}},\"additionalProperties\":false}"))
+    tools.push(def("pulp_gate", "Run accessibility, SEO, hygiene, Lighthouse budget, and SlopTotal gates on a built output directory.", "{\"type\":\"object\",\"properties\":{\"output_dir\":{\"type\":\"string\"},\"now_iso\":{\"type\":\"string\"},\"lighthouse_min\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"slop_max\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"require_aaa\":{\"type\":\"boolean\"}},\"required\":[\"output_dir\"],\"additionalProperties\":false}"))
+    tools.push(def("pulp_slop_check", "Score prose or HTML text with the deterministic SlopTotal analyser.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"is_html\":{\"type\":\"boolean\"},\"slop_max\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"text\"],\"additionalProperties\":false}"))
+    tools.push(def("pulp_media_plan", "Collect image specs from content_dir and emit a deterministic media generation/reuse plan.", "{\"type\":\"object\",\"properties\":{\"site_id\":{\"type\":\"string\"},\"content_dir\":{\"type\":\"string\"},\"assets_dir\":{\"type\":\"string\"},\"manifest_path\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\",\"enum\":[\"none\",\"antigravity\",\"codex\",\"fal_ai\"]}},\"additionalProperties\":false}"))
+    tools.push(def("pulp_media_audit", "Audit media references, alt text, orphan assets, and SHA-256 digests.", "{\"type\":\"object\",\"properties\":{\"content_dir\":{\"type\":\"string\"},\"assets_dir\":{\"type\":\"string\"},\"manifest_path\":{\"type\":\"string\"}},\"additionalProperties\":false}"))
+    tools.push(def("pulp_specialist_list", "List all six bundled specialist rubric packs (content, art, web-design, marketing, visual-qa, seo).", "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"))
+    tools.push(def("pulp_specialist_get", "Return the full rubric pack JSON for a specialist slug.", "{\"type\":\"object\",\"properties\":{\"specialist\":{\"type\":\"string\"}},\"required\":[\"specialist\"],\"additionalProperties\":false}"))
+    tools.push(def("pulp_specialist_evaluate", "Deterministically evaluate supplied text or a safe repository file against a specialist rubric pack.", "{\"type\":\"object\",\"properties\":{\"specialist\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"pass_threshold\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"specialist\"],\"additionalProperties\":false}"))
+    tools
+}
+
+/// Serialises the MCP `tools/list` result payload.
+pub fn tools_list_result_json() -> str {
+    let tools = list_tools()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tools\": [")
+    let i: u64 = 0
+    while i < tools.len() {
+        let t = tools[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "name", t.name, false)
+        pulpcms.media.push_json_field(mut out, "description", t.description, true)
+        out.push_str(", \"inputSchema\": ${t.input_schema_json}}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"tools\": []}" }
+}
+
+/// Serialises a `ToolResult` as an MCP `tools/call` result payload.
+pub fn tool_result_json(result: ToolResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\": [{\"type\": \"text\", \"text\": ")
+    std.json.push_str(mut out, result.text)
+    out.push_str("}], \"isError\": ${if result.is_error { "true" } else { "false" }}}")
+    try { out.to_str()? } catch { _ => "{\"content\": [], \"isError\": true}" }
+}
+
+priv fn validate_args_json(args_json: str) -> Result<str, str> {
+    if args_json.len() > MAX_TOOL_INPUT_BYTES {
+        return .Err("tool arguments exceed maximum allowed size")
+    }
+    let trimmed = std.text.trim(args_json)
+    let source = if trimmed.is_empty() { "{}" } else { trimmed }
+    let bytes = std.bytes.of_str(source)
+    let c = std.json.Cursor.new(bytes)
+    let kind = try { c.kind()? } catch { e => return .Err("invalid JSON arguments: ${e}") }
+    if kind != std.json.Kind.Object {
+        return .Err("tool arguments must be a JSON object")
+    }
+    let check = std.json.Cursor.new(bytes)
+    try { check.skip_value()? } catch { e => return .Err("invalid JSON arguments: ${e}") }
+    if !check.at_end() {
+        return .Err("trailing data after tool arguments object")
+    }
+    .Ok(source)
+}
+
+priv fn opt_str_arg(c: std.json.Cursor, key: str, fallback: str) -> Result<str, str> {
+    try { .Ok(c.str_or(key, fallback)?) } catch { e => .Err("invalid '${key}': ${e}") }
+}
+
+priv fn req_str_arg(c: std.json.Cursor, key: str) -> Result<str, str> {
+    let opt = try { c.opt_str(key)? } catch { e => return .Err("invalid '${key}': ${e}") }
+    match opt {
+        .Some(v) => if std.text.trim(v).is_empty() { .Err("argument '${key}' must not be empty") } else { .Ok(v) },
+        .None => .Err("missing required argument '${key}'"),
+    }
+}
+
+priv fn opt_u64_arg(c: std.json.Cursor, key: str, fallback: u64) -> Result<u64, str> {
+    try { .Ok(c.u64_or(key, fallback)?) } catch { e => .Err("invalid '${key}': ${e}") }
+}
+
+priv fn opt_bool_arg(c: std.json.Cursor, key: str, fallback: bool) -> Result<bool, str> {
+    try { .Ok(c.bool_or(key, fallback)?) } catch { e => .Err("invalid '${key}': ${e}") }
+}
+
+priv fn check_safe_no_symlink(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !pulpcms.content.is_safe_rel_path(path) {
+        return .Err("unsafe relative path refused: '${path}'")
+    }
+    let seg_start: u64 = 0
+    while seg_start < path.len() {
+        let seg_end = seg_start
+        while seg_end < path.len() && path.byte(seg_end) != 47 { seg_end = seg_end + 1 }
+        let prefix = try { std.text.from_utf8_slice(path[0..seg_end])? } catch {
+            _ => return .Err("invalid UTF-8 in path '${path}'")
+        }
+        let info_opt: Option<std.sys.FileKind> = try {
+            let st = std.sys.Fs.lstat(prefix)?
+            .Some(st.kind)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None
+            std.sys.IoError { .. } => return .Err("failed to inspect path '${prefix}'")
+        }
+        if info_opt == .Some(std.sys.FileKind.Symlink) {
+            return .Err("symlink refused in path '${prefix}'")
+        }
+        seg_start = seg_end + 1
+    }
+    .Ok(())
+}
+
+priv fn read_safe_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let () = check_safe_no_symlink(path)?
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("failed to read file '${path}'")
+        std.Malformed { .. } => .Err("invalid UTF-8 in file '${path}'")
+    }
+}
+
+priv fn load_manifest_checked(config_path: str) -> Result<pulpcms.config.Manifest, str> needs { std.sys.Fs } {
+    let raw = read_safe_file(config_path)?
+    let (core_toml, _) = try { pulpcms.build.extract_hygiene_config(raw)? } catch {
+        e => return .Err("invalid manifest config: ${e}")
+    }
+    try { .Ok(pulpcms.config.parse_manifest(core_toml)?) } catch {
+        e => .Err("invalid manifest: ${e}")
+    }
+}
+
+priv fn release_mode_name(mode: pulpcms.config.ReleaseMode) -> str {
+    match mode { .Approval => "approval", .Yolo => "yolo" }
+}
+
+priv fn deploy_target_name(target: pulpcms.config.DeployTarget) -> str {
+    match target { .CloudflarePages => "cloudflare_pages", .GitHubPages => "github_pages" }
+}
+
+priv fn tool_status(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let config_path = match opt_str_arg(c, "config_path", "pulp.toml") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let manifest = match load_manifest_checked(config_path) { .Ok(m) => m, .Err(e) => return err_result(e) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "workspace", manifest.workspace.name, false)
+    pulpcms.media.push_json_field(mut out, "config_path", config_path, true)
+    pulpcms.media.push_json_u64(mut out, "lighthouse_min", manifest.gates.lighthouse_min, true)
+    pulpcms.media.push_json_u64(mut out, "slop_max", manifest.gates.slop_max, true)
+    out.push_str(", \"sites\": [")
+    let i: u64 = 0
+    while i < manifest.sites.len() {
+        let s = manifest.sites[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "id", s.id, false)
+        pulpcms.media.push_json_field(mut out, "title", s.title, true)
+        pulpcms.media.push_json_field(mut out, "base_url", s.base_url, true)
+        pulpcms.media.push_json_field(mut out, "content_dir", s.content_dir, true)
+        pulpcms.media.push_json_field(mut out, "output_dir", s.output_dir, true)
+        pulpcms.media.push_json_field(mut out, "assets_dir", s.assets_dir, true)
+        pulpcms.media.push_json_field(mut out, "release_mode", release_mode_name(s.release_mode), true)
+        pulpcms.media.push_json_field(mut out, "deploy_target", deploy_target_name(s.deploy_target), true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    ok_result(try { out.to_str()? } catch { _ => "{}" })
+}
+
+priv fn tool_design_resolve(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let config_path = match opt_str_arg(c, "config_path", "pulp.toml") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let site_id = match req_str_arg(c, "site_id") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let manifest = match load_manifest_checked(config_path) { .Ok(m) => m, .Err(e) => return err_result(e) }
+    let ds = try { pulpcms.config.resolve_design(manifest, site_id)? } catch {
+        e => return err_result("${e}")
+    }
+    let tokens = pulpcms.design.apply_design_system_defaults(pulpcms.design.TokenSet {}, ds)
+    let css = pulpcms.design.tokens_to_css(tokens)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "site_id", site_id, false)
+    pulpcms.media.push_json_field(mut out, "theme", ds.theme, true)
+    pulpcms.media.push_json_field(mut out, "palette", ds.palette, true)
+    pulpcms.media.push_json_field(mut out, "font_heading", ds.font_heading, true)
+    pulpcms.media.push_json_field(mut out, "font_body", ds.font_body, true)
+    pulpcms.media.push_json_field(mut out, "css", css, true)
+    out.push_str("}")
+    ok_result(try { out.to_str()? } catch { _ => "{}" })
+}
+
+priv fn tool_build(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let config_path = match opt_str_arg(c, "config_path", "pulp.toml") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let site_id = match opt_str_arg(c, "site_id", "") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    if check_safe_no_symlink(config_path) is .Err(e) { return err_result(e) }
+    let reports = try { pulpcms.build.run_build_from_file(config_path, site_id)? } catch {
+        e => return err_result("${e}")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"reports\": [")
+    let i: u64 = 0
+    while i < reports.len() {
+        let r = reports[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "site_id", r.site_id, false)
+        pulpcms.media.push_json_field(mut out, "output_dir", r.output_dir, true)
+        pulpcms.media.push_json_u64(mut out, "pages_written", r.pages_written, true)
+        pulpcms.media.push_json_u64(mut out, "assets_copied", r.assets_copied, true)
+        pulpcms.media.push_json_u64(mut out, "hygiene_files_written", r.hygiene_files_written, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    ok_result(try { out.to_str()? } catch { _ => "{}" })
+}
+
+priv fn tool_gate(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let output_dir = match req_str_arg(c, "output_dir") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let now_iso = match opt_str_arg(c, "now_iso", "2026-12-30") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let lh_min = match opt_u64_arg(c, "lighthouse_min", 90) { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let slop_max = match opt_u64_arg(c, "slop_max", 20) { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let require_aaa = match opt_bool_arg(c, "require_aaa", false) { .Ok(v) => v, .Err(e) => return err_result(e) }
+    if check_safe_no_symlink(output_dir) is .Err(e) { return err_result(e) }
+    if lh_min > 100 || slop_max > 100 { return err_result("gate thresholds must be between 0 and 100") }
+    let gates = pulpcms.config.GatesConfig { a11y: true, seo: true, lighthouse_min: lh_min, slop_max }
+    let summary = pulpcms.gate.evaluate_site_gates(output_dir, gates, pulpcms.gate.BudgetConfig {}, now_iso, require_aaa)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"passed\": ${if summary.passed { "true" } else { "false" }}")
+    pulpcms.media.push_json_field(mut out, "output_dir", output_dir, true)
+    pulpcms.media.push_json_u64(mut out, "errors", summary.audit.errors, true)
+    pulpcms.media.push_json_u64(mut out, "warnings", summary.audit.warnings, true)
+    pulpcms.media.push_json_u64(mut out, "lighthouse_composite", summary.lighthouse.composite, true)
+    pulpcms.media.push_json_u64(mut out, "performance", summary.lighthouse.performance, true)
+    pulpcms.media.push_json_u64(mut out, "accessibility", summary.lighthouse.accessibility, true)
+    pulpcms.media.push_json_u64(mut out, "best_practices", summary.lighthouse.best_practices, true)
+    pulpcms.media.push_json_u64(mut out, "seo", summary.lighthouse.seo, true)
+    pulpcms.media.push_json_u64(mut out, "slop_avg", summary.slop.avg_score, true)
+    pulpcms.media.push_json_u64(mut out, "slop_peak", summary.slop.peak_score, true)
+    out.push_str("}")
+    ok_result(try { out.to_str()? } catch { _ => "{}" })
+}
+
+priv fn tool_slop_check(c: std.json.Cursor) -> ToolResult {
+    let text = match req_str_arg(c, "text") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let is_html = match opt_bool_arg(c, "is_html", false) { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let slop_max = match opt_u64_arg(c, "slop_max", 20) { .Ok(v) => v, .Err(e) => return err_result(e) }
+    if slop_max > 100 { return err_result("slop_max must be between 0 and 100") }
+    let report = if is_html { pulpcms.gate.analyse_html_slop(text, slop_max) } else { pulpcms.gate.analyse_slop(text, slop_max) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"passed\": ${if report.passed { "true" } else { "false" }}")
+    pulpcms.media.push_json_u64(mut out, "avg_score", report.avg_score, true)
+    pulpcms.media.push_json_u64(mut out, "peak_score", report.peak_score, true)
+    pulpcms.media.push_json_u64(mut out, "sentence_count", report.sentence_count, true)
+    pulpcms.media.push_json_u64(mut out, "word_count", report.word_count, true)
+    pulpcms.media.push_json_u64(mut out, "threshold", report.threshold, true)
+    pulpcms.media.push_json_u64(mut out, "hotspot_count", report.hotspots.len(), true)
+    out.push_str("}")
+    ok_result(try { out.to_str()? } catch { _ => "{}" })
+}
+
+priv fn tool_media_plan(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let site_id = match opt_str_arg(c, "site_id", "main") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let content_dir = match opt_str_arg(c, "content_dir", "content") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let assets_dir = match opt_str_arg(c, "assets_dir", "assets/generated") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let manifest_path = match opt_str_arg(c, "manifest_path", "assets/media-manifest.json") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let provider_raw = match opt_str_arg(c, "provider", "none") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    if check_safe_no_symlink(content_dir) is .Err(e) { return err_result(e) }
+    if check_safe_no_symlink(assets_dir) is .Err(e) { return err_result(e) }
+    if check_safe_no_symlink(manifest_path) is .Err(e) { return err_result(e) }
+    let .Some(provider) = pulpcms.media.parse_provider_name(provider_raw) else {
+        return err_result("unsupported image provider '${provider_raw}'")
+    }
+    let specs = try { pulpcms.media.collect_specs_from_dir(content_dir)? } catch { e => return err_result("${e}") }
+    let manifest = try { pulpcms.media.load_media_manifest(manifest_path)? } catch { e => return err_result("${e}") }
+    let plan = try { pulpcms.media.build_media_plan(site_id, assets_dir, provider, pulpcms.design.DesignSpec {}, manifest, specs)? } catch {
+        e => return err_result("${e}")
+    }
+    ok_result(pulpcms.media.plan_to_json(plan))
+}
+
+priv fn collect_refs_in_dir(dir: str, mut refs: Vec<pulpcms.media.MediaUsageRef>) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(())
+        std.sys.IoError { .. } => return .Err("failed to list '${dir}'")
+    }
+    entries.sort_by(|a, b| pulpcms.media.compare_str(a.name, b.name))
+    for entry in entries {
+        let child = pulpcms.media.join_media_path(dir, entry.name)
+        if entry.kind == std.sys.FileKind.Symlink { return .Err("symlink refused at '${child}'") }
+        if entry.kind == std.sys.FileKind.Dir {
+            let () = collect_refs_in_dir(child, mut refs)?
+        } else if entry.kind == std.sys.FileKind.File && std.text.ascii_lower_str(entry.name).ends_with(".md") {
+            let raw = read_safe_file(child)?
+            for r in pulpcms.media.extract_markdown_image_refs(raw, child) { refs.push(r.clone()) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn tool_media_audit(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let content_dir = match opt_str_arg(c, "content_dir", "content") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let assets_dir = match opt_str_arg(c, "assets_dir", "assets") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let manifest_path = match opt_str_arg(c, "manifest_path", "assets/media-manifest.json") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    if check_safe_no_symlink(content_dir) is .Err(e) { return err_result(e) }
+    if check_safe_no_symlink(assets_dir) is .Err(e) { return err_result(e) }
+    if check_safe_no_symlink(manifest_path) is .Err(e) { return err_result(e) }
+    let manifest = try { pulpcms.media.load_media_manifest(manifest_path)? } catch { e => return err_result("${e}") }
+    let refs = Vec.new<pulpcms.media.MediaUsageRef>()
+    if collect_refs_in_dir(content_dir, mut refs) is .Err(e) { return err_result(e) }
+    let report = try { pulpcms.media.audit_site_media(manifest, assets_dir, refs)? } catch { e => return err_result("${e}") }
+    let clean = pulpcms.media.is_audit_clean(report)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"clean\": ${if clean { "true" } else { "false" }}")
+    pulpcms.media.push_json_u64(mut out, "checked_assets", report.checked_assets, true)
+    pulpcms.media.push_json_u64(mut out, "checked_refs", report.checked_refs, true)
+    pulpcms.media.push_json_u64(mut out, "missing_alt", report.missing_alt.len(), true)
+    pulpcms.media.push_json_u64(mut out, "broken_refs", report.broken_refs.len(), true)
+    pulpcms.media.push_json_u64(mut out, "orphan_assets", report.orphan_assets.len(), true)
+    pulpcms.media.push_json_u64(mut out, "hash_mismatches", report.hash_mismatches.len(), true)
+    out.push_str("}")
+    ok_result(try { out.to_str()? } catch { _ => "{}" })
+}
+
+priv fn tool_specialist_get(c: std.json.Cursor) -> ToolResult {
+    let slug = match req_str_arg(c, "specialist") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let .Some(pack) = pulpcms.specialists.find_pack(slug) else {
+        return err_result("unknown specialist '${slug}'")
+    }
+    ok_result(pulpcms.specialists.pack_to_json(pack))
+}
+
+priv fn tool_specialist_evaluate(c: std.json.Cursor) -> ToolResult needs { std.sys.Fs } {
+    let slug = match req_str_arg(c, "specialist") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let .Some(id) = pulpcms.specialists.parse_specialist_id(slug) else {
+        return err_result("unknown specialist '${slug}'")
+    }
+    let threshold = match opt_u64_arg(c, "pass_threshold", 70) { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let inline_text = match opt_str_arg(c, "text", "") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let file_path = match opt_str_arg(c, "path", "") { .Ok(v) => v, .Err(e) => return err_result(e) }
+    if inline_text.is_empty() && file_path.is_empty() {
+        return err_result("provide either 'text' or 'path' to evaluate")
+    }
+    let target = if !inline_text.is_empty() {
+        inline_text
+    } else {
+        match read_safe_file(file_path) { .Ok(s) => s, .Err(e) => return err_result(e) }
+    }
+    ok_result(pulpcms.specialists.verdict_to_json(pulpcms.specialists.score_pack(id, target, threshold)))
+}
+
+/// Validates arguments and executes a named MCP tool fail-closed.
+pub fn call_tool(name: str, args_json: str) -> ToolResult needs { std.sys.Fs } {
+    let source = match validate_args_json(args_json) { .Ok(v) => v, .Err(e) => return err_result(e) }
+    let bytes = std.bytes.of_str(source)
+    let c = std.json.Cursor.new(bytes)
+    match name {
+        "pulp_status" => tool_status(c),
+        "pulp_design_resolve" => tool_design_resolve(c),
+        "pulp_build" => tool_build(c),
+        "pulp_gate" => tool_gate(c),
+        "pulp_slop_check" => tool_slop_check(c),
+        "pulp_media_plan" => tool_media_plan(c),
+        "pulp_media_audit" => tool_media_audit(c),
+        "pulp_specialist_list" => ok_result(pulpcms.specialists.packs_summary_json()),
+        "pulp_specialist_get" => tool_specialist_get(c),
+        "pulp_specialist_evaluate" => tool_specialist_evaluate(c),
+        _ => err_result("unknown tool '${name}'"),
+    }
+}

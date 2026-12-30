@@ -1,0 +1,224 @@
+namespace pulpcms.mcp
+
+priv fn seed_sample_workspace() needs { std.sys.Fs } {
+    let manifest = r#"
+[workspace]
+name = "bordersquirrel-demo"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+
+[design]
+theme = "editorial"
+palette = "indigo"
+font_heading = "Instrument Serif"
+font_body = "Inter, sans-serif"
+
+[gates]
+a11y = true
+seo = true
+lighthouse_min = 85
+slop_max = 25
+
+[sites.main]
+title = "Border Squirrel"
+base_url = "https://bordersquirrel.example"
+deploy_target = "cloudflare_pages"
+"#
+    let home = r#"---
+title: Welcome to Border Squirrel
+slug: index
+date: 2026-12-20
+status: published
+description: Static publishing without databases or runtime bloat.
+author: Alice Example
+locale: en-AU
+---
+# Fast static publishing
+
+Border Squirrel compiles Markdown files into clean HTML5, CSS tokens, and discovery files. Every build verifies links, headings, and contrast before release.
+"#
+    let _ = try { std.sys.write_text("pulp.toml", manifest)? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all("content")? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all("assets")? } catch { _ => () }
+    let _ = try { std.sys.write_text("content/index.md", home)? } catch { _ => () }
+}
+
+priv fn is_valid_json(raw: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    try { c.skip_value()? } catch { _ => return false }
+    c.at_end()
+}
+
+priv fn call_tool_json(id: str, name: str, args_json: str) -> str needs { std.sys.Fs } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args_json}}}"
+    let .Some(resp) = handle_message(req) else { assert(false); return "" }
+    resp
+}
+
+priv fn extract_tool_text(rpc_resp: str) -> (bool, str) {
+    assert(is_valid_json(rpc_resp))
+    let root = std.json.Cursor.new(std.bytes.of_str(rpc_resp))
+    let res = try { root.field("result")? } catch { _ => { assert(false); return (true, "") } }
+    let is_err = try { res.bool_or("isError", false)? } catch { _ => true }
+    let content = try { res.field("content")? } catch { _ => return (true, "") }
+    let first = try { content.index(0)? } catch { _ => return (true, "") }
+    let text = try { first.str_or("text", "")? } catch { _ => "" }
+    (is_err, text)
+}
+
+test "all six bundled specialist rubric packs are valid and deterministically scored" {
+    let packs = pulpcms.specialists.bundled_packs()
+    assert(packs.len() == 6)
+
+    let slugs = Set.new<str>()
+    for p in packs {
+        assert(slugs.insert(p.slug.clone()))
+        assert(!p.title.is_empty())
+        assert(!p.system_prompt.is_empty())
+        assert(p.checklist.len() >= 3)
+        assert(p.criteria.len() == 4)
+        let weight_sum: u64 = 0
+        for cr in p.criteria { weight_sum = weight_sum + cr.weight }
+        assert(weight_sum == 100)
+        assert(is_valid_json(p.output_schema))
+        assert(is_valid_json(pulpcms.specialists.pack_to_json(p)))
+    }
+
+    assert(pulpcms.specialists.parse_specialist_id("WEB_DESIGN") == .Some(.WebDesign))
+    assert(pulpcms.specialists.parse_specialist_id("visual-qa") == .Some(.VisualQa))
+    assert(pulpcms.specialists.parse_specialist_id("unknown") == .None)
+    assert(is_valid_json(pulpcms.specialists.packs_summary_json()))
+
+    let clean_doc = "PulpCMS builds fast static websites from Markdown in under 50ms. Teams review every pull request before release."
+    let sloppy_doc = "In today's fast-paced world, let us delve into a transformative tapestry of seamless synergy and leverage holistic paradigms."
+    let v_clean = pulpcms.specialists.score_pack(.Content, clean_doc, 70)
+    let v_slop = pulpcms.specialists.score_pack(.Content, sloppy_doc, 70)
+    assert(v_clean.total_score > v_slop.total_score)
+    assert(is_valid_json(pulpcms.specialists.verdict_to_json(v_clean)))
+
+    let rich_html = "<html lang=\"en-AU\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>Demo</title><meta name=\"description\" content=\"Static CMS\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"Demo\"><script type=\"application/ld+json\">{}</script></head><body><main><h1>Demo</h1><img src=\"a.png\" alt=\"Demo\" width=\"10\" height=\"10\"></main></body></html>"
+    assert(pulpcms.specialists.score_pack(.Seo, rich_html, 80).passed)
+    assert(pulpcms.specialists.score_pack(.VisualQa, rich_html, 80).passed)
+    assert(pulpcms.specialists.score_pack(.Art, "Editorial palette, soft daylight, aspect 16:9, negative prompt: text, alt text describing harbour, webp width 1200 height 675", 75).passed)
+    assert(pulpcms.specialists.score_pack(.Marketing, "Built for engineering teams shipping static docs under MIT licence. Read docs to get started.", 75).passed)
+    assert(pulpcms.specialists.score_pack(.WebDesign, "<main style=\"color:var(--pulp-fg)\"><h1>Demo</h1></main>", 75).passed)
+}
+
+test "handles MCP lifecycle handshake prompts resources and JSON-RPC errors fail-closed" {
+    provide { std.sys.MemFs } {
+        let .Some(init_json) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") else { assert(false); return () }
+        assert(is_valid_json(init_json))
+        let res = std.json.Cursor.new(std.bytes.of_str(init_json)).field("result")?
+        assert(res.str_or("protocolVersion", "")? == MCP_PROTOCOL_VERSION)
+        assert(res.field("serverInfo")?.str_or("name", "")? == "pulpcms")
+
+        assert(handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == .None)
+        assert(handle_message("   ") == .None)
+
+        let .Some(ping_json) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"method\":\"ping\"}") else { assert(false); return () }
+        assert(is_valid_json(ping_json))
+        assert(std.json.Cursor.new(std.bytes.of_str(ping_json)).str_or("id", "")? == "req-9")
+
+        let .Some(list_json) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else { assert(false); return () }
+        assert(is_valid_json(list_json))
+        assert(std.json.Cursor.new(std.bytes.of_str(list_json)).field("result")?.field("tools")?.index(9)?.str_or("name", "")? == "pulp_specialist_evaluate")
+
+        let .Some(prompts_json) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}") else { assert(false); return () }
+        assert(is_valid_json(prompts_json))
+        assert(std.json.Cursor.new(std.bytes.of_str(prompts_json)).field("result")?.field("prompts")?.index(5)?.str_or("name", "")? == "specialist-seo")
+
+        let .Some(pget_json) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"specialist-art\",\"arguments\":{\"content\":\"Hero brief\"}}}") else { assert(false); return () }
+        assert(pget_json.contains("Hero brief"))
+
+        let .Some(res_list) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\"}") else { assert(false); return () }
+        assert(is_valid_json(res_list))
+        assert(std.json.Cursor.new(std.bytes.of_str(res_list)).field("result")?.field("resources")?.index(0)?.str_or("uri", "")? == "pulpcms://specialists/content")
+
+        let .Some(res_read) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"pulpcms://specialists/seo\"}}") else { assert(false); return () }
+        assert(res_read.contains("SEO & Discovery Specialist"))
+
+        let .Some(res_404) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"pulpcms://specialists/missing\"}}") else { assert(false); return () }
+        assert(std.json.Cursor.new(std.bytes.of_str(res_404)).field("error")?.i64_or("code", 0)? == -32002)
+
+        let .Some(parse_err) = handle_message("{bad json") else { assert(false); return () }
+        assert(std.json.Cursor.new(std.bytes.of_str(parse_err)).field("error")?.i64_or("code", 0)? == -32700)
+
+        let .Some(ver_err) = handle_message("{\"jsonrpc\":\"1.0\",\"id\":8,\"method\":\"ping\"}") else { assert(false); return () }
+        assert(std.json.Cursor.new(std.bytes.of_str(ver_err)).field("error")?.i64_or("code", 0)? == -32600)
+
+        let .Some(missing_id) = handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") else { assert(false); return () }
+        assert(std.json.Cursor.new(std.bytes.of_str(missing_id)).field("error")?.i64_or("code", 0)? == -32600)
+
+        let .Some(unknown_m) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"does/not_exist\"}") else { assert(false); return () }
+        assert(std.json.Cursor.new(std.bytes.of_str(unknown_m)).field("error")?.i64_or("code", 0)? == -32601)
+
+        let .Some(bad_args) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"pulp_status\",\"arguments\":[]}}") else { assert(false); return () }
+        assert(std.json.Cursor.new(std.bytes.of_str(bad_args)).field("error")?.i64_or("code", 0)? == -32602)
+
+        let big = std.bytes.Bytes.with_capacity(MAX_REQUEST_BYTES + 1)
+        let i: u64 = 0
+        while i <= MAX_REQUEST_BYTES { big.push_byte(97); i = i + 1 }
+        let .Some(too_big) = handle_message(big.to_str()?) else { assert(false); return () }
+        assert(std.json.Cursor.new(std.bytes.of_str(too_big)).field("error")?.i64_or("code", 0)? == -32600)
+    }
+}
+
+test "executes consolidated MCP tools end-to-end on MemFs and refuses unsafe paths" {
+    provide { std.sys.MemFs } {
+        seed_sample_workspace()
+
+        let (e_status, t_status) = extract_tool_text(call_tool_json("1", "pulp_status", "{}"))
+        assert(!e_status)
+        assert(is_valid_json(t_status))
+        assert(std.json.Cursor.new(std.bytes.of_str(t_status)).str_or("workspace", "")? == "bordersquirrel-demo")
+
+        let (e_design, t_design) = extract_tool_text(call_tool_json("2", "pulp_design_resolve", "{\"site_id\":\"main\"}"))
+        assert(!e_design)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_design)).str_or("palette", "")? == "indigo")
+
+        let (e_build, t_build) = extract_tool_text(call_tool_json("3", "pulp_build", "{\"site_id\":\"main\"}"))
+        assert(!e_build)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_build)).field("reports")?.index(0)?.u64_or("pages_written", 0)? == 1)
+
+        let (e_gate, t_gate) = extract_tool_text(call_tool_json("4", "pulp_gate", "{\"output_dir\":\"dist\",\"lighthouse_min\":70,\"slop_max\":30}"))
+        assert(!e_gate)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_gate)).u64_or("lighthouse_composite", 0)? >= 70)
+
+        let (e_slop, t_slop) = extract_tool_text(call_tool_json("5", "pulp_slop_check", "{\"text\":\"Clean static sites load quickly and remain easy to audit.\",\"slop_max\":20}"))
+        assert(!e_slop)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_slop)).bool_or("passed", false)?)
+
+        let (e_mplan, t_mplan) = extract_tool_text(call_tool_json("6", "pulp_media_plan", "{\"content_dir\":\"content\",\"assets_dir\":\"assets\"}"))
+        assert(!e_mplan)
+        assert(is_valid_json(t_mplan))
+
+        let (e_maudit, t_maudit) = extract_tool_text(call_tool_json("7", "pulp_media_audit", "{\"content_dir\":\"content\",\"assets_dir\":\"assets\"}"))
+        assert(!e_maudit)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_maudit)).bool_or("clean", false)?)
+
+        let (e_slist, t_slist) = extract_tool_text(call_tool_json("8", "pulp_specialist_list", "{}"))
+        assert(!e_slist)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_slist)).field("specialists")?.index(5)?.str_or("slug", "")? == "seo")
+
+        let (e_sget, t_sget) = extract_tool_text(call_tool_json("9", "pulp_specialist_get", "{\"specialist\":\"web-design\"}"))
+        assert(!e_sget)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_sget)).str_or("slug", "")? == "web-design")
+
+        let (e_seval, t_seval) = extract_tool_text(call_tool_json("10", "pulp_specialist_evaluate", "{\"specialist\":\"content\",\"path\":\"content/index.md\",\"pass_threshold\":50}"))
+        assert(!e_seval)
+        assert(std.json.Cursor.new(std.bytes.of_str(t_seval)).str_or("specialist", "")? == "content")
+
+        let (e_trav, _) = extract_tool_text(call_tool_json("11", "pulp_status", "{\"config_path\":\"../pulp.toml\"}"))
+        assert(e_trav)
+        let (e_abs, _) = extract_tool_text(call_tool_json("12", "pulp_gate", "{\"output_dir\":\"/etc\"}"))
+        assert(e_abs)
+        let (e_eval_trav, _) = extract_tool_text(call_tool_json("13", "pulp_specialist_evaluate", "{\"specialist\":\"content\",\"path\":\"a\\\\b.md\"}"))
+        assert(e_eval_trav)
+        let (e_unk_tool, _) = extract_tool_text(call_tool_json("14", "pulp_nonexistent", "{}"))
+        assert(e_unk_tool)
+
+        let batch = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n\r\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n"
+        assert(serve_stdio_lines(batch).lines().len() == 2)
+    }
+}

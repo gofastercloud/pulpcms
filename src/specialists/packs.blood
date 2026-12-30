@@ -1,0 +1,429 @@
+namespace pulpcms.specialists
+
+// Six bundled specialist rubric packs (`content`, `art`, `web-design`, `marketing`,
+// `visual-qa`, `seo`) for deterministic editorial review and MCP tool/prompt exposure.
+
+/// Canonical identifier for each bundled PulpCMS specialist rubric pack.
+@derive(Copy, Eq, Show)
+pub enum SpecialistId {
+    Content,
+    Art,
+    WebDesign,
+    Marketing,
+    VisualQa,
+    Seo,
+}
+
+/// Single weighted evaluation criterion inside a specialist rubric pack.
+@derive(Eq, Show)
+pub struct RubricCriterion {
+    id: str,
+    label: str,
+    weight: u64,
+    prompt: str,
+    pass_signal: str,
+    fail_signal: str,
+}
+
+/// Complete bundled specialist rubric pack including prompt, criteria, checklist, and schema.
+@derive(Eq, Show)
+pub struct SpecialistPack {
+    id: SpecialistId,
+    slug: str,
+    title: str,
+    role: str,
+    summary: str,
+    system_prompt: str,
+    criteria: Vec<RubricCriterion>,
+    checklist: Vec<str>,
+    output_schema: str,
+    max_score: u64,
+}
+
+/// Per-criterion score and diagnostic note produced by deterministic rubric evaluation.
+@derive(Eq, Show)
+pub struct CriterionScore {
+    criterion_id: str,
+    score: u64,
+    note: str,
+}
+
+/// Overall verdict emitted when evaluating content or artefacts against a specialist pack.
+@derive(Eq, Show)
+pub struct RubricVerdict {
+    specialist: str,
+    total_score: u64,
+    max_score: u64,
+    pass_threshold: u64,
+    passed: bool,
+    summary: str,
+    findings: Vec<CriterionScore>,
+}
+
+/// Returns the canonical hyphenated slug for `id`.
+pub fn specialist_slug(id: SpecialistId) -> str {
+    match id {
+        .Content => "content",
+        .Art => "art",
+        .WebDesign => "web-design",
+        .Marketing => "marketing",
+        .VisualQa => "visual-qa",
+        .Seo => "seo",
+    }
+}
+
+/// Parses a specialist slug (case-insensitive, allowing underscores) into a `SpecialistId`.
+pub fn parse_specialist_id(raw: str) -> Option<SpecialistId> {
+    let key = std.text.ascii_lower_str(std.text.trim(raw)).replace("_", "-")
+    match key {
+        "content" => .Some(.Content),
+        "art" => .Some(.Art),
+        "web-design" | "webdesign" => .Some(.WebDesign),
+        "marketing" => .Some(.Marketing),
+        "visual-qa" | "visualqa" => .Some(.VisualQa),
+        "seo" => .Some(.Seo),
+        _ => .None,
+    }
+}
+
+/// Returns all six bundled specialist identifiers in canonical order.
+pub fn all_specialist_ids() -> Vec<SpecialistId> {
+    let ids = Vec.new<SpecialistId>()
+    ids.push(.Content)
+    ids.push(.Art)
+    ids.push(.WebDesign)
+    ids.push(.Marketing)
+    ids.push(.VisualQa)
+    ids.push(.Seo)
+    ids
+}
+
+priv fn crit(
+    move id: str, move label: str, weight: u64, move prompt: str, move pass_signal: str, move fail_signal: str,
+) -> RubricCriterion {
+    RubricCriterion { id, label, weight, prompt, pass_signal, fail_signal }
+}
+
+priv fn pack_schema(slug: str) -> str {
+    "{\"type\":\"object\",\"properties\":{\"specialist\":{\"const\":\"${slug}\"},\"total_score\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"passed\":{\"type\":\"boolean\"},\"summary\":{\"type\":\"string\"},\"findings\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"criterion_id\":{\"type\":\"string\"},\"score\":{\"type\":\"integer\"},\"note\":{\"type\":\"string\"}},\"required\":[\"criterion_id\",\"score\",\"note\"]}}},\"required\":[\"specialist\",\"total_score\",\"passed\",\"summary\",\"findings\"]}"
+}
+
+priv fn content_pack() -> SpecialistPack {
+    let c = Vec.new<RubricCriterion>()
+    c.push(crit("clarity", "Clarity & structure", 25, "Does the piece open with a concrete thesis and follow logical headings?", "Clear lead sentence, scannable headings, zero filler.", "Vague preamble or rambling paragraphs."))
+    c.push(crit("slop-free", "Low-slop prose", 30, "Are sentences direct, specific, and free of synthetic buzzwords?", "Plain verbs, concrete evidence, low SlopTotal score.", "Buzzword stacking, filler transitions, or padded templates."))
+    c.push(crit("voice", "Spelling & voice consistency", 20, "Does copy keep consistent Australian English spelling and calm register?", "Consistent en-AU spelling and crisp editorial tone.", "Mixed locales, breathless hype, or robotic hedging."))
+    c.push(crit("evidence", "Specificity & accuracy", 25, "Are claims backed by concrete examples, figures, or working links?", "Verifiable facts and concrete examples.", "Unsupported superlatives or placeholder copy."))
+    let chk = ["Lead states what the page solves in two sentences.", "Zero TODO or lorem ipsum placeholders remain.", "SlopTotal score sits at or below workspace slop_max.", "Consistent Australian English spelling throughout."]
+    let list = Vec.new<str>()
+    for item in chk { list.push(item.clone()) }
+    SpecialistPack {
+        id: .Content, slug: "content", title: "Content Editorial Specialist", role: "Senior technical & editorial copy editor",
+        summary: "Audits clarity, factual specificity, consistent Australian English voice, and SlopTotal discipline.",
+        system_prompt: "You are the PulpCMS Content Specialist. Review Markdown and rendered prose for clarity, concrete evidence, consistent Australian English spelling, and low SlopTotal phrasing. Prefer plain, direct sentences and reject filler.",
+        criteria: c, checklist: list, output_schema: pack_schema("content"), max_score: 100,
+    }
+}
+
+priv fn art_pack() -> SpecialistPack {
+    let c = Vec.new<RubricCriterion>()
+    c.push(crit("direction", "Art-direction alignment", 30, "Do prompts and imagery match the site palette, mood, and texture rules in DESIGN.md?", "Explicit palette, lighting, and compositional notes aligned to theme.", "Generic stock aesthetics or conflicting colour palettes."))
+    c.push(crit("specificity", "Prompt specificity", 25, "Do image specs declare subject, framing, lighting, negative constraints, and dimensions?", "Clear subject, aspect ratio, format, and negative prompt.", "One-line vague prompts missing framing or constraints."))
+    c.push(crit("alt-text", "Descriptive alt text", 25, "Does every editorial image include concise, informative alternative text?", "Every image carries meaningful alt text describing function/content.", "Empty, duplicate, or filename-based alt text."))
+    c.push(crit("hygiene", "Asset format & weight", 20, "Are assets content-addressed in web-appropriate formats with explicit dimensions?", "Modern format (WebP/AVIF/PNG/JPEG), dimensions declared, lean payload.", "Missing dimensions, bloated originals, or broken references."))
+    let chk = ["Subject, lighting, and palette tie back to DESIGN.md.", "Negative prompt excludes text artefacts and clutter.", "Every asset specifies width, height, and meaningful alt text.", "Output paths stay content-addressed under assets_dir."]
+    let list = Vec.new<str>()
+    for item in chk { list.push(item.clone()) }
+    SpecialistPack {
+        id: .Art, slug: "art", title: "Art Direction Specialist", role: "Editorial art director & media planner",
+        summary: "Evaluates image briefs, DESIGN.md coherence, negative constraints, alt text, and asset hygiene.",
+        system_prompt: "You are the PulpCMS Art Specialist. Critique image prompts, hero compositions, and media manifests against DESIGN.md mood, colour palette, lighting discipline, explicit dimensions, and accessible alt text.",
+        criteria: c, checklist: list, output_schema: pack_schema("art"), max_score: 100,
+    }
+}
+
+priv fn web_design_pack() -> SpecialistPack {
+    let c = Vec.new<RubricCriterion>()
+    c.push(crit("tokens", "Design-token discipline", 25, "Are colours, typography, and spacing sourced from CSS custom properties rather than hard-coded values?", "Semantic --pulp-* variables used consistently.", "Scattered magic hex codes or mismatched type scales."))
+    c.push(crit("contrast", "Contrast & readability", 30, "Do foreground/background token pairs meet WCAG AA (4.5:1 body, 3:1 large) and comfortable measure?", "Verified contrast ratios and readable line length.", "Low-contrast muted text or cramped line height."))
+    c.push(crit("semantics", "Semantic HTML5 & layout", 25, "Are landmark elements, heading hierarchy, and responsive structure cleanly composed?", "header/main/footer landmarks, single h1, logical h2/h3 order.", "Div soup, skipped heading levels, or missing landmarks."))
+    c.push(crit("restraint", "Zero-bloat restraint", 20, "Does the page stay lean without unnecessary runtime JavaScript or visual noise?", "Static HTML/CSS first, clear focal hierarchy, calm whitespace.", "Gratuitous scripts, heavy shadows, or cluttered boxes."))
+    let chk = ["Colours and type derive from resolved design tokens.", "Text contrast passes WCAG AA or higher.", "Landmarks (header, main, footer) and a single h1 are present.", "Zero unnecessary runtime JS frameworks ship by default."]
+    let list = Vec.new<str>()
+    for item in chk { list.push(item.clone()) }
+    SpecialistPack {
+        id: .WebDesign, slug: "web-design", title: "Web Design Systems Specialist", role: "Principal design-systems & UI engineer",
+        summary: "Reviews semantic HTML5, design-token discipline, typographic hierarchy, contrast, and lean layout.",
+        system_prompt: "You are the PulpCMS Web Design Specialist. Inspect layouts, component templates, and token CSS for semantic HTML5 landmarks, WCAG contrast, consistent design tokens, balanced whitespace, and zero-JS-by-default restraint.",
+        criteria: c, checklist: list, output_schema: pack_schema("web-design"), max_score: 100,
+    }
+}
+
+priv fn marketing_pack() -> SpecialistPack {
+    let c = Vec.new<RubricCriterion>()
+    c.push(crit("positioning", "Value proposition clarity", 30, "Does the opening fold explain who the product is for and why it beats alternatives?", "Specific audience, concrete outcome, honest differentiation.", "Abstract slogans that fit any competing product."))
+    c.push(crit("cta", "Actionable next step", 25, "Is there a single, unmistakable primary call to action matched to reader intent?", "Clear verb-led CTA with low-friction destination.", "Competing CTAs, dead links, or passive sign-offs."))
+    c.push(crit("credibility", "Proof & trust signals", 25, "Are claims supported with realistic metrics, documentation, or transparent pricing/licence terms?", "Concrete facts, clear licensing, verifiable proof.", "Fabricated testimonials or unsubstantiated superlatives."))
+    c.push(crit("tone", "Anti-hype discipline", 20, "Does persuasive copy stay grounded, respectful, and free of manipulative filler?", "Direct benefit language with low SlopTotal score.", "Buzzword inflation, fake urgency, or breathless cliches."))
+    let chk = ["Hero states audience, problem, and concrete outcome.", "One primary call to action leads to a working route.", "Claims avoid hype and cite concrete facts or docs.", "Copy passes SlopTotal ceiling without filler phrases."]
+    let list = Vec.new<str>()
+    for item in chk { list.push(item.clone()) }
+    SpecialistPack {
+        id: .Marketing, slug: "marketing", title: "Marketing & Positioning Specialist", role: "Product positioning & conversion strategist",
+        summary: "Assesses positioning clarity, primary CTAs, grounded proof points, and anti-hype messaging.",
+        system_prompt: "You are the PulpCMS Marketing Specialist. Evaluate landing pages and launch copy for crisp positioning, a single clear call to action, verifiable proof, and honest Australian English copy free of hype.",
+        criteria: c, checklist: list, output_schema: pack_schema("marketing"), max_score: 100,
+    }
+}
+
+priv fn visual_qa_pack() -> SpecialistPack {
+    let c = Vec.new<RubricCriterion>()
+    c.push(crit("hierarchy", "Heading & layout integrity", 25, "Are headings, landmarks, and visual groupings structurally intact across pages?", "Single h1, clean landmark nesting, no broken markup.", "Missing h1, unclosed tags, or duplicate main landmarks."))
+    c.push(crit("media-dims", "CLS & image dimensions", 25, "Do images declare explicit width/height and non-empty alt attributes to prevent layout shift?", "All img tags carry width, height, and alt attributes.", "Missing dimensions risking CLS or blank alt attributes."))
+    c.push(crit("a11y", "Viewport & accessibility parity", 25, "Are lang, viewport meta, skip links, and accessible labels present on every page?", "lang attribute, viewport meta, descriptive link labels.", "Missing lang/viewport or generic click-here links."))
+    c.push(crit("safety", "Escaping & error-page hygiene", 25, "Is emitted HTML free of unescaped scripts, broken relative links, or raw placeholders?", "Properly escaped markup, valid 404 route, zero TODOs.", "Unescaped script payloads, placeholder text, or broken links."))
+    let chk = ["Every HTML document declares lang and viewport meta.", "All images include explicit width, height, and alt text.", "Single h1 and balanced landmark structure verified.", "Zero placeholder tokens or broken relative paths remain."]
+    let list = Vec.new<str>()
+    for item in chk { list.push(item.clone()) }
+    SpecialistPack {
+        id: .VisualQa, slug: "visual-qa", title: "Visual QA Specialist", role: "Accessibility & layout verification lead",
+        summary: "Checks DOM structure, CLS-safe image dimensions, viewport/a11y attributes, and clean rendering.",
+        system_prompt: "You are the PulpCMS Visual QA Specialist. Inspect rendered HTML and output artefacts for structural regressions, missing image dimensions, accessibility parity, escaping flaws, and layout-shift risks.",
+        criteria: c, checklist: list, output_schema: pack_schema("visual-qa"), max_score: 100,
+    }
+}
+
+priv fn seo_pack() -> SpecialistPack {
+    let c = Vec.new<RubricCriterion>()
+    c.push(crit("metadata", "Title & meta description", 25, "Does each page provide a unique, concise title and meta description?", "Both <title> and meta description present and descriptive.", "Missing or empty title/description metadata."))
+    c.push(crit("canonical", "Canonical & OpenGraph tags", 25, "Are canonical URLs and og:title/og:description/og:image tags declared cleanly?", "Absolute canonical link and core OpenGraph tags present.", "Missing canonical link or empty social metadata."))
+    c.push(crit("structured", "JSON-LD & escaping safety", 25, "Does the page emit valid application/ld+json without script breakout characters?", "Valid escaped JSON-LD block present.", "Missing structured data or unescaped script breakout."))
+    c.push(crit("discovery", "Crawl & AI-discovery hygiene", 25, "Are robots.txt, sitemap.xml, feed.xml, and llms.txt cleanly surfaced and aligned?", "Clear heading hierarchy, sitemap reference, clean URLs.", "Missing discovery artefacts or conflicting index signals."))
+    let chk = ["Unique <title> and meta description on every page.", "Absolute canonical URL and OpenGraph tags verified.", "Escaped application/ld+json structured data present.", "robots.txt, sitemap.xml, feed.xml, and llms.txt emitted."]
+    let list = Vec.new<str>()
+    for item in chk { list.push(item.clone()) }
+    SpecialistPack {
+        id: .Seo, slug: "seo", title: "SEO & Discovery Specialist", role: "Technical SEO & structured-data auditor",
+        summary: "Audits titles, descriptions, canonical/OpenGraph tags, escaped JSON-LD, and crawl discovery files.",
+        system_prompt: "You are the PulpCMS SEO Specialist. Audit HTML pages and discovery files for title/meta completeness, canonical URLs, OpenGraph tags, safely escaped JSON-LD, and robots/sitemap/llms.txt hygiene.",
+        criteria: c, checklist: list, output_schema: pack_schema("seo"), max_score: 100,
+    }
+}
+
+/// Returns the bundled specialist rubric pack for `id`.
+pub fn get_pack(id: SpecialistId) -> SpecialistPack {
+    match id {
+        .Content => content_pack(),
+        .Art => art_pack(),
+        .WebDesign => web_design_pack(),
+        .Marketing => marketing_pack(),
+        .VisualQa => visual_qa_pack(),
+        .Seo => seo_pack(),
+    }
+}
+
+/// Looks up a bundled specialist rubric pack by slug.
+pub fn find_pack(slug: str) -> Option<SpecialistPack> {
+    match parse_specialist_id(slug) {
+        .Some(id) => .Some(get_pack(id)),
+        .None => .None,
+    }
+}
+
+/// Returns all six bundled specialist rubric packs in canonical order.
+pub fn bundled_packs() -> Vec<SpecialistPack> {
+    let packs = Vec.new<SpecialistPack>()
+    for id in all_specialist_ids() { packs.push(get_pack(id)) }
+    packs
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, key: str, items: [str], comma: bool) {
+    if comma { out.push_str(", ") }
+    out.push_str("\"${key}\": [")
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push_str(", ") }
+        std.json.push_str(mut out, items[i])
+        i = i + 1
+    }
+    out.push_str("]")
+}
+
+/// Serialises a complete specialist rubric pack as deterministic JSON.
+pub fn pack_to_json(pack: SpecialistPack) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "slug", pack.slug, false)
+    pulpcms.media.push_json_field(mut out, "title", pack.title, true)
+    pulpcms.media.push_json_field(mut out, "role", pack.role, true)
+    pulpcms.media.push_json_field(mut out, "summary", pack.summary, true)
+    pulpcms.media.push_json_field(mut out, "system_prompt", pack.system_prompt, true)
+    pulpcms.media.push_json_u64(mut out, "max_score", pack.max_score, true)
+    out.push_str(", \"criteria\": [")
+    let i: u64 = 0
+    while i < pack.criteria.len() {
+        let cr = pack.criteria[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "id", cr.id, false)
+        pulpcms.media.push_json_field(mut out, "label", cr.label, true)
+        pulpcms.media.push_json_u64(mut out, "weight", cr.weight, true)
+        pulpcms.media.push_json_field(mut out, "prompt", cr.prompt, true)
+        pulpcms.media.push_json_field(mut out, "pass_signal", cr.pass_signal, true)
+        pulpcms.media.push_json_field(mut out, "fail_signal", cr.fail_signal, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]")
+    push_str_array(mut out, "checklist", pack.checklist, true)
+    out.push_str(", \"output_schema\": ${pack.output_schema}}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+/// Serialises a compact index of all six bundled specialist rubric packs as JSON.
+pub fn packs_summary_json() -> str {
+    let packs = bundled_packs()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"specialists\": [")
+    let i: u64 = 0
+    while i < packs.len() {
+        let p = packs[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "slug", p.slug, false)
+        pulpcms.media.push_json_field(mut out, "title", p.title, true)
+        pulpcms.media.push_json_field(mut out, "role", p.role, true)
+        pulpcms.media.push_json_field(mut out, "summary", p.summary, true)
+        pulpcms.media.push_json_u64(mut out, "criteria_count", p.criteria.len(), true)
+        pulpcms.media.push_json_u64(mut out, "max_score", p.max_score, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{\"specialists\": []}" }
+}
+
+priv fn score_item(move id: str, weight: u64, ok: bool, move pass_note: str, move fail_note: str) -> CriterionScore {
+    let score: u64 = if ok { weight } else { weight / 3 }
+    CriterionScore { criterion_id: id, score, note: if ok { pass_note } else { fail_note } }
+}
+
+priv fn has_placeholder(low: str) -> bool {
+    low.contains("lorem ipsum") || low.contains("todo:") || low.contains("tbd")
+}
+
+priv fn score_content(text: str, low: str) -> Vec<CriterionScore> {
+    let slop = pulpcms.gate.analyse_slop(text, 20)
+    let slop_score: u64 = if slop.peak_score <= 20 { 30 } else if slop.peak_score <= 40 { 18 } else { 8 }
+    let has_lead = slop.word_count >= 12
+    let no_ph = !has_placeholder(low)
+    let has_num = low.contains("0") || low.contains("1") || low.contains("2") || low.contains("http") || low.contains("%")
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("clarity", 25, has_lead && text.contains("."), "Clear sentence structure detected.", "Add a concise lead paragraph with concrete statements."))
+    out.push(CriterionScore { criterion_id: "slop-free", score: slop_score, note: "SlopTotal peak=${slop.peak_score}, avg=${slop.avg_score}." })
+    out.push(score_item("voice", 20, no_ph && !low.contains("color:"), "No placeholder tokens or US colour property leakage.", "Remove placeholder text and keep Australian English voice."))
+    out.push(score_item("evidence", 25, has_num, "Concrete figures or links support claims.", "Add figures, examples, or verifiable links."))
+    out
+}
+
+priv fn score_art(low: str) -> Vec<CriterionScore> {
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("direction", 30, low.contains("palette") || low.contains("light") || low.contains("editorial") || low.contains("tone"), "Art-direction cues present.", "Include palette, lighting, and tone aligned with DESIGN.md."))
+    out.push(score_item("specificity", 25, low.contains("aspect") || low.contains("negative") || low.contains("width"), "Prompt includes framing or constraint fields.", "Specify aspect ratio, dimensions, and negative prompt."))
+    out.push(score_item("alt-text", 25, low.contains("alt"), "Alt-text guidance or attribute present.", "Provide concise, descriptive alt text for every asset."))
+    out.push(score_item("hygiene", 20, low.contains("webp") || low.contains("avif") || low.contains("png") || low.contains("jpeg") || low.contains("height"), "Format or dimension metadata specified.", "Declare explicit format and width/height dimensions."))
+    out
+}
+
+priv fn score_web_design(low: str) -> Vec<CriterionScore> {
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("tokens", 25, low.contains("--pulp-") || low.contains("var(--"), "Uses semantic CSS custom properties.", "Reference design tokens via CSS custom properties."))
+    out.push(score_item("contrast", 30, low.contains("color") || low.contains("colour") || low.contains("contrast") || low.contains("#"), "Colour/contrast definitions present.", "Verify foreground/background token contrast against WCAG AA."))
+    out.push(score_item("semantics", 25, low.contains("<main") && low.contains("<h1"), "Semantic <main> landmark and <h1> present.", "Include <main> landmark and a single top-level <h1>."))
+    out.push(score_item("restraint", 20, !low.contains("<script src="), "No heavy external script dependency detected.", "Remove unnecessary external scripts to keep payload lean."))
+    out
+}
+
+priv fn score_marketing(text: str, low: str) -> Vec<CriterionScore> {
+    let slop = pulpcms.gate.analyse_slop(text, 20)
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("positioning", 30, slop.word_count >= 10 && !has_placeholder(low), "Substantive positioning copy present.", "State target audience, problem, and concrete outcome."))
+    out.push(score_item("cta", 25, low.contains("get started") || low.contains("read docs") || low.contains("href=") || low.contains("install") || low.contains("try "), "Clear next-step action detected.", "Add one clear, verb-led call to action."))
+    out.push(score_item("credibility", 25, low.contains("mit") || low.contains("docs") || low.contains("benchmark") || low.contains("http") || low.contains("%"), "Concrete proof or licensing signal found.", "Back claims with metrics, documentation, or licence terms."))
+    out.push(score_item("tone", 20, slop.passed, "Copy meets SlopTotal discipline (peak=${slop.peak_score}).", "Trim hype and buzzwords (peak=${slop.peak_score})."))
+    out
+}
+
+priv fn score_visual_qa(text: str, low: str) -> Vec<CriterionScore> {
+    let miss_dims = pulpcms.gate.count_images_missing_dims(text)
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("hierarchy", 25, low.contains("<h1") && low.contains("<main"), "Heading and main landmark present.", "Ensure single <h1> and <main> landmark exist."))
+    out.push(score_item("media-dims", 25, miss_dims == 0, "Zero images missing explicit dimensions.", "${miss_dims} image tag(s) missing width/height dimensions."))
+    out.push(score_item("a11y", 25, low.contains("lang=") && low.contains("viewport"), "lang and viewport metadata present.", "Add lang attribute and viewport meta tag."))
+    out.push(score_item("safety", 25, !has_placeholder(low) && !low.contains("javascript:"), "No placeholders or javascript: URIs detected.", "Remove placeholder text or unsafe javascript: links."))
+    out
+}
+
+priv fn score_seo(text: str, low: str) -> Vec<CriterionScore> {
+    let out = Vec.new<CriterionScore>()
+    out.push(score_item("metadata", 25, low.contains("<title>") && low.contains("name=\"description\""), "Title and meta description tags present.", "Add unique <title> and meta description tags."))
+    out.push(score_item("canonical", 25, low.contains("rel=\"canonical\"") && low.contains("og:title"), "Canonical URL and OpenGraph title present.", "Declare canonical link and OpenGraph tags."))
+    out.push(score_item("structured", 25, low.contains("application/ld+json") && !low.contains("</script><script>"), "Structured JSON-LD block detected.", "Add escaped application/ld+json metadata."))
+    out.push(score_item("discovery", 25, low.contains("sitemap") || low.contains("robots") || low.contains("llms") || text.contains("<h1"), "Discovery or heading signals present.", "Ensure sitemap.xml, robots.txt, and llms.txt are wired."))
+    out
+}
+
+/// Deterministically evaluates `target_text` against the specialist rubric pack `id`.
+pub fn score_pack(id: SpecialistId, target_text: str, pass_threshold: u64) -> RubricVerdict {
+    let slug = specialist_slug(id)
+    let threshold = if pass_threshold > 100 { 100 } else { pass_threshold }
+    let low = std.text.ascii_lower_str(target_text)
+    let findings = match id {
+        .Content => score_content(target_text, low),
+        .Art => score_art(low),
+        .WebDesign => score_web_design(low),
+        .Marketing => score_marketing(target_text, low),
+        .VisualQa => score_visual_qa(target_text, low),
+        .Seo => score_seo(target_text, low),
+    }
+    let total: u64 = 0
+    for f in findings { total = total + f.score }
+    if total > 100 { total = 100 }
+    let passed = total >= threshold
+    let status = if passed { "passed" } else { "below threshold" }
+    RubricVerdict {
+        specialist: slug,
+        total_score: total,
+        max_score: 100,
+        pass_threshold: threshold,
+        passed,
+        summary: "${slug} rubric scored ${total}/100 (${status}, threshold ${threshold}).",
+        findings,
+    }
+}
+
+/// Serialises a `RubricVerdict` as deterministic JSON.
+pub fn verdict_to_json(verdict: RubricVerdict) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "specialist", verdict.specialist, false)
+    pulpcms.media.push_json_u64(mut out, "total_score", verdict.total_score, true)
+    pulpcms.media.push_json_u64(mut out, "max_score", verdict.max_score, true)
+    pulpcms.media.push_json_u64(mut out, "pass_threshold", verdict.pass_threshold, true)
+    out.push_str(", \"passed\": ${if verdict.passed { "true" } else { "false" }}")
+    pulpcms.media.push_json_field(mut out, "summary", verdict.summary, true)
+    out.push_str(", \"findings\": [")
+    let i: u64 = 0
+    while i < verdict.findings.len() {
+        let f = verdict.findings[i]
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{")
+        pulpcms.media.push_json_field(mut out, "criterion_id", f.criterion_id, false)
+        pulpcms.media.push_json_u64(mut out, "score", f.score, true)
+        pulpcms.media.push_json_field(mut out, "note", f.note, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
