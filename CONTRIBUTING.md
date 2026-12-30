@@ -8,14 +8,14 @@ Thank you for contributing to PulpCMS (`bordersquirrel_pulpcms`). Please follow 
 
 PulpCMS strictly follows a two-repo model:
 
-- This repository contains only the `pulpcms` engine, tests, governance configuration, public documentation, and `skills/pulpcms/SKILL.md`.
+- This repository contains only the `pulpcms` engine, tests, governance configuration (`bandage.toml`), and public documentation.
 - User sites, themes, generated media, `pulp.toml` files, and deploy workflows live in separate content repositories created with `pulpcms init` (for example `pulp-bordersquirrel`).
 
 When testing end-to-end manually, always scaffold into a temporary directory outside this checkout (such as `/tmp/pulp-smoke`).
 
 ## Prerequisites
 
-- **Blood `0.0.26`** toolchain
+- **Blood `0.0.28`** toolchain
 - **Git**
 - Optional: `bandage` (for mechanical governance audits against `bandage.toml`)
 
@@ -50,7 +50,8 @@ bandage audit
 
 - **Australian English:** Use Australian spelling in prose, comments, and docs (e.g. `colour`, `serialised`, `normalise`, `sanitise`, `analyse`, `recognised`, `behaviour`, `artefact`, `defence`, `catalogue`, `licence` as a noun). Preserve exact API, TOML, JSON, and CLI identifiers verbatim.
 - **File size:** Keep every file `<= 420` non-blank LOC. Split cohesive modules cleanly rather than growing monoliths.
-- **Blood `0.0.26` syntax:** Local `let` bindings are mutable by default (never write `let mut`).
+- **Blood `0.0.28` syntax:** Local `let` bindings are mutable by default (never write `let mut`).
+- **Honest control labelling:** Clearly distinguish **Shipped (wired)** CLI/runtime controls from **Staged (unwired)** library helpers in documentation.
 - **Zero external coupling:** PulpCMS is standalone MIT open source. Never introduce dependencies on private repositories or external orchestrators.
 - **Zero package dependencies:** Keep `deps: []` in `package.blood`.
 
@@ -66,10 +67,10 @@ bandage audit
 Confirm every applicable item before requesting review:
 
 - [ ] All HTML text, HTML attributes, JSON-LD values, XML values, and TOML strings are escaped for their exact output context.
-- [ ] File paths validate `is_safe_rel_path` (or explicit safe path rules) and refuse symlinks via `lstat` prefix checks.
+- [ ] File paths validate `is_safe_rel_path` (or `is_safe_repo_path` / `RepoRootFs` for absolute CLI roots) and refuse symlinks via `lstat` prefix checks.
 - [ ] Header and directive values reject CR, LF, and NUL bytes.
 - [ ] External binaries are invoked via argv vectors only—never shell strings.
-- [ ] Invalid config, frontmatter, missing assets, and malformed payloads fail closed with structured errors.
+- [ ] Invalid config, frontmatter, missing assets, malformed payloads, and missing/empty `_headers` fail closed with structured errors.
 - [ ] Zero secret-like literals or persisted credentials appear in code, tests, docs, or emitted artefacts.
 - [ ] Optional `telltale.sock` telemetry remains disabled by default and silently no-ops if absent or if its parent directory is not mode `0700`.
 
@@ -77,7 +78,7 @@ Confirm every applicable item before requesting review:
 
 1. Create a focused branch covering a single cohesive change.
 2. Keep diffs small and avoid unrelated formatting churn.
-3. Update `README.md`, `QUICKSTART.md`, `ARCHITECTURE.md`, `SECURITY.md`, or `skills/pulpcms/SKILL.md` whenever CLI flags, config keys, MCP tools, or security invariants change.
+3. Update [README.md](README.md), [QUICKSTART.md](QUICKSTART.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), or [SPEC.md](SPEC.md) whenever CLI flags, config keys, MCP tools, or security invariants change.
 4. Run `blood check && blood test` and paste the passing summary in your PR description.
 
 ## Licence

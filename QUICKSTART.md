@@ -1,15 +1,16 @@
 # Quickstart Guide
 
-This guide walks through building the `pulpcms` engine binary, scaffolding a **separate user content repository** (for example `pulp-bordersquirrel`), authoring content and Cutaway video specifications, running quality gates, previewing locally, and deploying.
+This guide walks through building the `pulpcms` engine binary, scaffolding a **separate user content repository** (for example `pulp-bordersquirrel`), authoring content, building, running quality and workspace gates, previewing locally, verifying live headers, and deploying.
 
 > PulpCMS enforces a strict two-repo model. Never place site content, generated assets, or `pulp.toml` workspaces inside the `pulpcms` engine repository—the CLI refuses to mutate it.
 
 ## Prerequisites
 
-- **Blood `0.0.26`** toolchain (`blood` on `PATH`)
+- **Blood `0.0.28`** toolchain (`blood` on `PATH`)
 - **Git**
+- Optional: `curl` (required when running `pulpcms verify-live`)
 - Optional: `wrangler` for Cloudflare Workers Static Assets deployment
-- Optional: `cutaway` binary for rendering declarative 3D product films from frontmatter specs
+- Optional: `cutaway` binary for the staged Cutaway 3D product-film pipeline
 
 ## 1. Verify and Build the Engine
 
@@ -94,7 +95,7 @@ output_dir = "sites/main/assets/generated"
 
 [telemetry]
 enabled = false
-socket_path = ""                # Optional path to 0700-protected telltale.sock
+socket_path = ""                # Staged (unwired); reserved for 0700 telltale.sock
 
 [sites.main]
 title = "BorderSquirrel"
@@ -133,12 +134,14 @@ max_items = 50
 
 All header and directive values reject CR, LF, and NUL bytes to prevent injection. `[manifest]` accepts both `theme_colour`/`theme_color` and `background_colour`/`background_color`.
 
+Optional site-level overrides (`_headers`, `_redirects`) placed beside `content_dir` are emitted in place of defaults when present. Self-hosted `.woff2` fonts placed under `<assets_dir>/fonts/` are automatically discovered and bundled into `@font-face` rules and `<link rel="preload">` tags.
+
 ## 4. Author Content with Frontmatter
 
 Every Markdown file under `content_dir` must begin with TOML (`+++`) or YAML (`---`) frontmatter.
 
 - **Required fields:** `title`, `slug`, `date` (ISO 8601 `YYYY-MM-DD` or RFC 3339 timestamp), `status` (`draft` | `review` | `published`)
-- **Optional fields:** `description`, `author`, `tags`, `canonical_url`, `og_image`, `template`, `locale`
+- **Optional fields:** `description`, `eyebrow`, `author`, `tags`, `canonical_url`, `og_image`, `template`, `locale`
 
 ```markdown
 ---
@@ -146,6 +149,7 @@ title: Welcome to BorderSquirrel
 slug: index
 date: 2026-01-15
 status: published
+eyebrow: Release Note
 description: Standalone static publishing powered by PulpCMS.
 tags: [release, docs]
 locale: en-AU
@@ -153,17 +157,17 @@ locale: en-AU
 # Welcome
 
 Plain, direct Markdown compiled to semantic HTML5 with zero runtime JavaScript.
+
+[Read the docs](/docs/) [View status](/status/)
 ```
 
-Only `published` pages are emitted to `dist/`, `sitemap.xml`, `feed.xml`, `llms.txt`, and `llms-full.txt`.
+Only `published` pages are emitted to `dist/`, `sitemap.xml`, `feed.xml`, `llms.txt`, and `llms-full.txt`. Paragraphs containing only 1–4 Markdown links render as styled `.pulp-cta-row` / `.pulp-btn` buttons.
 
-## 5. Declarative Media & Cutaway Frontmatter Video Specs
+## 5. Declarative Media & Staged Cutaway Video Specs
 
-PulpCMS supports declarative image specifications (`[[images]]` in TOML or `images:` in YAML) and optional **Cutaway 3D product-film video specifications** (`[[videos]]` in TOML or `videos:` in YAML) directly in Markdown frontmatter.
+### Image Planning — Shipped (wired)
 
-### Image Planning
-
-Run the deterministic media planner to emit reuse/generate actions injected with `DESIGN.md` art direction:
+Run the deterministic media planner to emit reuse/generate actions injected with `DESIGN.md` art direction (`pulpcms media plan` does not invoke external image providers yet—provider execution in `src/media/providers.blood` is **Staged (unwired)**):
 
 ```sh
 pulpcms --repo ../pulp-bordersquirrel media plan \
@@ -175,11 +179,9 @@ pulpcms --repo ../pulp-bordersquirrel media plan \
   --json
 ```
 
-### Cutaway Video Frontmatter Specifications
+### Cutaway Video Frontmatter Specifications — Staged (unwired)
 
-Declare one or more video specs per page using `[[videos]]` (TOML frontmatter) or `videos:` (YAML frontmatter). Duplicate `slug` values within the same document fail closed.
-
-#### YAML Example
+`src/media/cutaway_video.blood` implements parsing, brief hashing, an argv-only `cutaway build` runner, magic-byte container sniffing, and `assets/manifest.toml` serialisation. It is **not yet invoked** by `pulpcms build` or `pulpcms media`. The schema for future/library use is:
 
 ```yaml
 videos:
@@ -197,8 +199,6 @@ videos:
     loop: false
 ```
 
-#### TOML Example
-
 ```toml
 [[videos]]
 slug = "hero-demo"
@@ -210,66 +210,40 @@ slot = "media_stage"
 alt = "Twelve-second product animation of the modular frame assembling."
 aspect = "16:9"
 width = 1280
-height = 720
+height: 720
 captions_lang = "en-AU"
 captions_label = "English"
 autoplay = false
 loop = true
 ```
 
-#### Cutaway Video Field Reference
+Key validation rules: unique `slug` per document; at least one of `prompt` or `url` (`url` must be safe relative or `https://`); `duration` `1`..`300`; `aspect` in `1:1`, `16:9`, `4:3`, `3:2`, `4:5`, `9:16`, `21:9`; `width`/`height > 0`; container sniffing for MP4 (`ftyp`, excluding `avif`/`avis`), WebM (EBML), WebVTT (`WEBVTT`), and poster images.
 
-| Field | Default | Validation / Notes |
-|---|---|---|
-| `slug` | *(required)* | Unique per document; valid media slug identifier |
-| `prompt` | `""` | At least one of `prompt` or `url` is required; combined with `DESIGN.md` art direction to produce a SHA-256 `brief_hash` |
-| `url` | `""` | Optional source or direct `.mp4`/`.webm` reference; safe relative path or `https://` URL only (no control bytes, `..`, or arbitrary schemes) |
-| `duration` | `12` | Seconds; must be `1`..`300` |
-| `poster` | `""` | Optional poster image path or `https://` URL; defaults to `<assets_dir>/<slug>.<sha12>.png` in generated briefs |
-| `captions` | `""` | Optional WebVTT captions path or `https://` URL; defaults to `<assets_dir>/<slug>.<sha12>.vtt` in generated briefs |
-| `slot` | `"media_stage"` | Target 1P UI component slot (renders with `MediaStageProps`, muted controls enabled by default) |
-| `alt` | `""` | Accessible description; falls back to `prompt` or a slug-based label when omitted |
-| `aspect` | `"16:9"` | One of `1:1`, `16:9`, `4:3`, `3:2`, `4:5`, `9:16`, `21:9` |
-| `width` | `1280` | Must be `> 0` |
-| `height` | `720` | Must be `> 0` |
-| `captions_lang` | `"en-AU"` | BCP 47 language tag for `<track>` |
-| `captions_label` | `"English"` | Human-readable caption track label |
-| `autoplay` | `false` | Boolean (`true` / `false`) |
-| `loop` | `false` | Boolean (`true` / `false`) |
-
-#### Cutaway Assets & `assets/manifest.toml`
-
-When the optional `cutaway` pipeline runs, PulpCMS writes a deterministic brief JSON file (`<slug>.<sha12>.brief.json`) and invokes `cutaway build` strictly with an argv vector (never a shell string):
-
-- Binary names must be safe tokens (no spaces, slashes, backslashes, or shell metacharacters).
-- Output bytes are verified by container magic bytes before acceptance:
-  - **MP4:** `ftyp` box (excluding `avif`/`avis` brands)
-  - **WebM:** EBML header (`1A 45 DF A3`)
-  - **VTT:** `WEBVTT` header (optional UTF-8 BOM)
-  - **Poster:** Sniffed image container header (`png`, `jpeg`, `webp`, `avif`, `svg`)
-- Registered assets are stored content-addressed as `<assets_dir>/<slug>.<sha12>.<ext>` and tracked deterministically (sorted by path) in `assets/manifest.toml` (`version = 1`, `[[assets]]` entries carrying `slug`, `kind`, `path`, `sha256`, `sha12`, `bytes`, `mime`, `width`, `height`, `duration_s`, `alt`, `provider`, and `brief_hash`).
-
-Cutaway is entirely optional: builds without `cutaway` installed continue to work using checked-in assets or plain images.
-
-## 6. Build, Gate, and Review
+## 6. Build, Gate, Review, and Verify Live
 
 Run commands from the content repo or pass `--repo`:
 
 ```sh
-# Compile all sites and emit full web-hygiene/AI-discovery suite
+# Compile all sites, emit hashed CSS (assets/pulp.<sha8>.css), favicons, and full hygiene suite
 pulpcms --repo ../pulp-bordersquirrel build
 
 # Evaluate a11y, SEO, hygiene, Lighthouse-budget, and SlopTotal gates
 pulpcms --repo ../pulp-bordersquirrel gate --site main --json
+
+# Run multi-site workspace invariants explicitly (auto-enabled on multi-site without --output)
+pulpcms --repo ../pulp-bordersquirrel gate --workspace --hub main --json
 
 # Run a single-shot specialist check (content | art | web-design | marketing | visual-qa | seo)
 pulpcms --repo ../pulp-bordersquirrel run --specialist seo --site main --dry-run
 
 # Launch the loopback-only Operator & Approval Web UI (http://127.0.0.1:4173/)
 pulpcms --repo ../pulp-bordersquirrel serve --site main
+
+# Verify live deployed headers (COOP/CORP/CSP parity) against local dist/_headers
+pulpcms --repo ../pulp-bordersquirrel verify-live --url https://bordersquirrel.example --json
 ```
 
-To expose PulpCMS to an MCP-compatible agent over stdio:
+To expose PulpCMS to an MCP-compatible agent over stdio (launch against a content repo, since `pulpcms mcp` does not run `guard_not_engine_repo`):
 
 ```sh
 pulpcms mcp
@@ -277,7 +251,7 @@ pulpcms mcp
 
 ## 7. Approve and Deploy
 
-Under `release_mode = "approval"` (default), review the staged output and scorecard, then record a decision:
+Under `release_mode = "approval"` (default), record a decision on an existing release record under `.pulpcms/releases/`:
 
 ```sh
 pulpcms --repo ../pulp-bordersquirrel release approve \
@@ -286,16 +260,13 @@ pulpcms --repo ../pulp-bordersquirrel release approve \
   --note "Gates passed; copy reviewed"
 ```
 
-Use `reject` with `--note` to block promotion. Under `release_mode = "yolo"`, publishing still requires every quality gate to pass—it skips only the human sign-off pause.
+Use `reject` with `--note` to block promotion. Automatic release-record creation, YOLO auto-promotion, and live deploy invocations in `src/release/state.blood`, `cloudflare.blood`, and `github_pages.blood` are currently **Staged (unwired)**; deploy the compiled `dist/` directory using your generated target config:
 
 - **Cloudflare Workers Static Assets (`cloudflare_pages`):** Uses `deploy/cloudflare/wrangler.jsonc` pointing at `dist/` (keep `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in CI secrets or your shell environment, never in Git).
 - **GitHub Pages (`github_pages`):** Uses `.github/workflows/pulpcms-pages.yml` and automatically emits `.nojekyll`.
 
-## 8. Optional Local Telemetry
+After deploying, run `pulpcms verify-live --url <https://...>` to confirm live COOP/CORP/CSP parity.
 
-To emit minimal build metrics (`pulpcms_build_ms`, `pulpcms_pages_total`, `pulpcms_slop_peak`, `pulpcms_gate_pass`) to a local collector:
+## 8. Optional Local Telemetry — Staged (unwired)
 
-1. Set `[telemetry].enabled = true` in `pulp.toml`.
-2. Supply `socket_path`, export `TELLTALE_UDS`, or place `telltale.sock` inside `$XDG_RUNTIME_DIR` (directory mode must be exactly `0700`).
-
-If the socket is absent, not a socket, or fails the `0700` parent directory check, PulpCMS performs a silent no-op and the build proceeds normally.
+`src/telemetry/telltale.blood` is implemented and unit-tested, **not yet wired** into `pulpcms build`. Once wired, enabling `[telemetry].enabled = true` will resolve `socket_path`, `TELLTALE_UDS`, or `$XDG_RUNTIME_DIR/telltale.sock` (parent directory mode must be exactly `0700`, leaf must be `S_IFSOCK`), emit `pulpcms_build_ms`, `pulpcms_pages_total`, `pulpcms_slop_peak`, and `pulpcms_gate_pass`, and silently no-op on any failure.

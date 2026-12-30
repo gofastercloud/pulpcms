@@ -1,13 +1,13 @@
 # PulpCMS v0.1 Specification
 
-PulpCMS (`bordersquirrel_pulpcms`) is a standalone, MIT-licensed, Git-native static CMS and site builder written in Blood `0.0.26`.
+PulpCMS (`bordersquirrel_pulpcms`) is a standalone, MIT-licensed, Git-native static CMS and site builder written in Blood `0.0.28` (`deps: []`).
 
 ## 1. Core Principles
 
-- **Pure Git-native content:** Every page, post, and asset lives in the repository as Markdown with YAML/TOML frontmatter. Git history is the sole audit trail and revision store.
+- **Pure Git-native content:** Every page, post, and asset lives in an external content repository as Markdown with YAML/TOML frontmatter. Git history is the sole audit trail and revision store.
 - **Zero database:** No SQLite, Postgres, Redis, or persistent CMS daemon is required for authoring, building, verifying, or deploying sites.
-- **Fail closed:** Invalid frontmatter, malformed `pulp.toml` manifests, missing assets, duplicate site IDs, unknown configuration keys, and unsafe paths abort the build with a structured error.
-- **Standalone architecture:** PulpCMS has zero coupling to any external orchestrator or private repository. Optional local telemetry uses a Unix domain socket (`telltale.sock`, `POST /v1/ingest`) and acts as a silent no-op if the socket is absent or its parent directory is not mode `0700`.
+- **Fail closed:** Invalid frontmatter, malformed `pulp.toml` manifests, missing assets, duplicate site IDs, unknown configuration keys, unsafe paths, symlinks, and missing/invalid `_headers` abort with structured errors.
+- **Standalone architecture:** PulpCMS has zero coupling to any external orchestrator or private repository. Optional local telemetry (`telltale.sock`, `POST /v1/ingest`) is currently **Staged (unwired)** and silently no-ops if absent or if its parent directory is not mode `0700`.
 
 ## 2. Multi-Site Workspace (`pulp.toml`)
 
@@ -22,6 +22,7 @@ A repository is configured by a root `pulp.toml` manifest supporting both single
 | `[gates]` | No | Quality gate defaults (`a11y`, `seo`, `lighthouse_min`, `slop_max`). |
 | `[imagegen]` | No | Image generation provider configuration (`enabled`, `provider`, `output_dir`). |
 | `[telemetry]` | No | Optional local telemetry (`enabled`, `socket_path`). |
+| `[robots]`, `[security]`, `[headers]`, `[manifest]`, `[feed]` | No | Optional web-hygiene sections extracted by `src/build/hygiene_extract.blood`. |
 | `[site]` | Conditional | Shorthand single-site declaration with canonical ID `main`. |
 | `[sites.<id>]` | Conditional | Named site declaration (`id` matches `[a-z0-9_-]+`). |
 | `[sites.<id>.design]` | No | Per-site design-system overrides merged over `[design]`. |
@@ -39,9 +40,8 @@ assets_dir = "assets"
 release_mode = "approval"
 
 [design]
-theme = "editorial"
-styles_path = "design/styles.json"
-components_dir = "design/components"
+theme = "default"
+styles_path = "design/tokens.toml"
 palette = "slate"
 font_heading = "Instrument Serif"
 font_body = "Inter"
@@ -53,8 +53,8 @@ lighthouse_min = 90
 slop_max = 20
 
 [imagegen]
-enabled = true
-provider = "fal_ai"
+enabled = false
+provider = "none"
 output_dir = "assets/generated"
 
 [telemetry]
@@ -82,79 +82,82 @@ palette = "indigo"
 
 ### 2.3 Design-System Resolution
 
-`resolve_design(manifest, site_id)` computes the effective design system for a site by starting from workspace `[design]` defaults and overriding any field explicitly set in `[sites.<id>.design]`. Sites without overrides inherit the shared design system verbatim. Requesting an unknown `site_id` fails with `UnknownSite`.
+`resolve_design(manifest, site_id)` computes the effective design system by starting from workspace `[design]` defaults and overriding any field explicitly set in `[sites.<id>.design]`. Requesting an unknown `site_id` fails with `UnknownSite`.
 
 ## 3. Content Model (Markdown + Frontmatter)
 
-- Each content file contains a delimited frontmatter header followed by CommonMark-compatible Markdown body text.
+- Each content file contains TOML (`+++`) or YAML (`---`) frontmatter followed by CommonMark-compatible Markdown body text.
 - Required frontmatter fields: `title`, `slug`, `date` (ISO 8601), `status` (`draft` | `review` | `published`).
-- Optional frontmatter fields: `description`, `author`, `tags`, `canonical_url`, `og_image`, `template`, `locale`.
-- Relative links and image references are resolved against the site's `content_dir` and `assets_dir`; missing targets fail the build.
-- Content and asset paths are checked strictly before read or copy: symlinks, absolute paths, backslashes, null bytes, and `..` traversal segments are rejected.
+- Optional frontmatter fields: `description`, `eyebrow`, `author`, `tags`, `canonical_url`, `og_image`, `template`, `locale`.
+- Headings `h2`–`h6` receive deterministic slug IDs (with optional `{#custom-id}` override and deduplication). Paragraphs containing only 1–4 Markdown links render as styled `.pulp-cta-row` / `.pulp-btn` groups.
+- Relative links and image references are resolved against `content_dir` and `assets_dir`; missing targets fail the build.
+- Content and asset paths refuse symlinks, absolute paths, backslashes, null bytes, and `..` traversal segments.
 
-## 4. Blood First-Party UI Components
+## 4. First-Party Blood UI Components & External Stylesheets
 
-- Templates and layouts are authored as pure first-party (1P) Blood UI components emitting deterministic, semantic HTML5 and CSS custom properties sourced from resolved design tokens.
+- Templates and layouts are authored as pure 1P Blood UI components emitting semantic HTML5 across 11 slots: `hero`, `nav`, `bento`, `cards`, `prose`, `code`, `pricing`, `faq`, `footer`, `media_stage`, `release_table`.
 - Zero runtime JavaScript frameworks are injected by default.
-- Component rendering enforces context-aware escaping:
-  - HTML text and attributes escape `&`, `<`, `>`, `"`, and `'`.
-  - JSON-LD blocks escape `<`, `>`, `&`, and line separators so user data can never break out of `<script type="application/ld+json">`.
+- Compiled styles (tokens, built-in layout CSS with light-theme overrides, discovered `.woff2` `@font-face` rules, and optional sibling `custom.css`) are bundled into content-addressed `assets/pulp.<sha8>.css`, enabling strict `style-src 'self'` CSP on static sites.
+- Component rendering enforces context-aware escaping: HTML text/attributes escape `&`, `<`, `>`, `"`, and `'`; JSON-LD blocks escape markup characters and Unicode line separators.
 
 ## 5. Release Modes: YOLO vs Approval
 
-| Mode | Behaviour | Typical Use |
+| Mode | Behaviour | Wiring Status |
 |---|---|---|
-| `approval` (default) | Builds staged artefacts, runs all quality gates, writes a review bundle/summary, and waits for explicit human approval before publishing. | Marketing sites, regulated content, primary domains. |
-| `yolo` | Runs all quality gates and, if every gate passes, publishes automatically to the configured deploy target without manual sign-off. | Internal docs, sandboxes, preview branches. |
+| `approval` (default) | Builds artefacts, runs gates, waits for explicit human approval (`release approve`) before publishing. | `release approve\|reject` **Shipped (wired)**; automatic staging/deploy **Staged (unwired)**. |
+| `yolo` | Runs identical fail-closed quality gates and auto-approves only when every gate passes. | State machine helpers **Staged (unwired)** in `src/release/state.blood`. |
 
-Both modes run the exact same fail-closed build and quality gate pipeline. `yolo` skips only the human approval pause—it never bypasses security or quality checks.
+`yolo` skips only the human approval pause—it never bypasses security or quality checks.
 
-## 6. Deployment Targets
+## 6. Deployment Targets & Live Verification
 
-PulpCMS produces self-contained static output directories per site with two first-class deployment adapters in v0.1:
+- **Cloudflare Workers Static Assets (`cloudflare_pages`):** `pulpcms init --deploy cloudflare` writes `deploy/cloudflare/wrangler.jsonc` (**Shipped (wired)**). `src/release/cloudflare.blood` (`render_wrangler_config`, `build_cloudflare_mcp_payload`, `deploy_cloudflare_live`) is **Staged (unwired)**.
+- **GitHub Pages (`github_pages`):** `pulpcms init --deploy gh-pages` renders `.github/workflows/pulpcms-pages.yml` (**Shipped (wired)**), and builds emit `.nojekyll`. `build_github_pages_payload` and `write_github_pages_workflow` are **Staged (unwired)**.
+- **Live verification (`pulpcms verify-live`):** **Shipped (wired)** in `src/release/live_verify.blood`—checks HTTP status, COOP/CORP/CSP parity with local `_headers`, strict CSP (no `'unsafe-inline'`/`'unsafe-eval'` or banned beacons), HSTS, `nosniff`, `Referrer-Policy`, and body hygiene.
 
-- **Cloudflare Pages (`cloudflare_pages`):** Emits `_headers`, `_redirects`, and static asset bundles ready for Cloudflare Pages deployment.
-- **GitHub Pages (`github_pages`):** Emits `.nojekyll`, canonical URL paths, and static bundles ready for GitHub Pages artefact upload.
+## 7. Media & Video Providers
 
-Deployment adapters validate target configuration before touching external tooling and never commit credentials to the repository.
+- **Image planner (`pulpcms media plan`):** **Shipped (wired)**—parses `[[images]]`/`images:` specs, injects `DESIGN.md` art direction, and emits deterministic reuse/generate plans.
+- **Image providers (`none`, `antigravity`, `codex`, `fal_ai`):** **Staged (unwired)** in `src/media/providers.blood`.
+- **Cutaway video pipeline (`[[videos]]`/`videos:`):** **Staged (unwired)** in `src/media/cutaway_video.blood`—includes brief hashing, argv-only `cutaway build` runner, container magic-byte sniffing, and `assets/manifest.toml`.
 
-## 7. Image Generation Providers
+## 8. Quality & Workspace Gates
 
-Optional hero and inline editorial image generation is abstracted behind a provider interface configured under `[imagegen]`:
+Evaluated deterministically via `pulpcms gate` (**Shipped (wired)**):
 
-- **`none`:** Disabled (default). Zero external image calls.
-- **`antigravity`:** Delegates generation to the Antigravity image generation provider.
-- **`codex`:** Delegates generation to the Codex image generation provider.
-- **`fal_ai`:** Calls the Fal.ai image generation backend using caller-supplied environment credentials.
-
-Generated assets are written under `imagegen.output_dir` (validated as a safe relative path), checked for non-empty bytes and expected format headers, and referenced explicitly from frontmatter so builds remain reproducible from Git.
-
-## 8. Quality Gates
-
-Every build evaluates configurable, deterministic quality gates before release:
-
-- **Accessibility (`a11y`):** Checks landmark structure, heading hierarchy, image `alt` text, form labels, link text quality, language attribute (`lang`), and colour contrast tokens.
-- **SEO (`seo`):** Checks `<title>`, meta description, canonical URL, OpenGraph tags, valid JSON-LD structured data, `sitemap.xml`, and `robots.txt`.
-- **Lighthouse (`lighthouse_min`, 0–100):** Enforces minimum composite score thresholds across performance, accessibility, best practices, and SEO budgets (including payload and image dimension checks).
-- **SlopTotal (`slop_max`, 0–100):** Flags repetitive filler phrasing, excessive buzzwords, bloated sentence templates, and unedited synthetic prose above the configured ceiling.
-
-Any gate failure exits non-zero and blocks both `approval` promotion and `yolo` publishing.
+- **Accessibility (`a11y`):** Landmarks, heading hierarchy, `alt` text, skip link, `lang`, viewport, and WCAG 2.1 contrast tokens.
+- **SEO (`seo`):** Title deduplication, meta description, canonical URL, OpenGraph, JSON-LD, `sitemap.xml`, `robots.txt` (including `robots.txt`/`llms.txt` conflict checks).
+- **Hygiene & assets:** `_headers`, `manifest.webmanifest`, RFC 9116 `.well-known/security.txt`, `feed.xml`, `404.html`, `@font-face` asset references, and `code` overflow-wrap.
+- **Lighthouse budget (`lighthouse_min`, 0–100):** Static byte, DOM, and Core Web Vitals budgets.
+- **SlopTotal (`slop_max`, 0–100):** Synthetic-prose scoring, draft/insider leak lexicons, and US-spelling checks.
+- **Workspace invariants (`--workspace`, `--hub`):** Minimum `250` landing words, `.pulp-btn` CTA, hub links to every site, cross-site `#fragment` resolution, and duplicate `hub_hero.jpg` ban.
 
 ## 9. Security Floor
 
-- Escape all HTML text, HTML attributes, and JSON-LD string values (preventing `</script>` breakout).
-- Refuse symlinks, absolute paths, backslashes, null bytes, and `..` traversal in content, asset, output, and design-system paths.
-- Fail closed on invalid frontmatter, invalid `pulp.toml`, duplicate site IDs, duplicate keys, unknown sections/keys, and missing assets.
+- Escape HTML text, HTML attributes, JSON-LD strings, XML, and TOML scalars for their exact output context.
+- Refuse symlinks, absolute paths (except confined `RepoRootFs` CLI roots and staged `telemetry.socket_path`), backslashes, null bytes, and `..` traversal.
+- Fail closed on invalid frontmatter, invalid `pulp.toml`, duplicate site IDs, duplicate keys, unknown sections/keys, missing assets, and missing/empty/symlinked `_headers`.
 - Zero secrets persisted in config or emitted artefacts.
-- Hermetic unit tests run exclusively on in-memory fakes (`MemFs`, `Process.Test`, `Env.Test`) with zero live network calls or host mutations.
+- Hermetic unit tests run exclusively on `MemFs`, `Process.Test`, and `Env.Test` with zero live network calls, host mutations, or wall-clock sleeps.
 
-## 10. Optional Telemetry (`telltale.sock`)
+## 10. Optional Telemetry (`telltale.sock`) — Staged (unwired)
 
-When `[telemetry].enabled = true` and `socket_path` points to a local Unix socket whose parent directory has permissions `0700`, PulpCMS emits minimal build-lifecycle events via `POST /v1/ingest` using non-blocking send/receive/close semantics. If the socket is absent or fails the permission check, telemetry is a silent no-op and never fails a build.
+`src/telemetry/telltale.blood` implements `POST /v1/ingest` over a local Unix domain socket when `[telemetry].enabled = true`, verifying `0700` parent directory permissions and `S_IFSOCK` leaf type. It is **not yet called** from `pulpcms build`. Under Blood `0.0.28`, `std.sys.Unix.connect` remains blocking; non-blocking mode is enabled immediately afterwards for send, receive, and close.
 
-## 11. CLI & Module Layout (v0.1)
+## 11. Live Module Summary (v0.1)
 
-- `src/main.blood`: CLI entry point (`pulpcms.main`).
-- `src/config/manifest.blood`: `pulp.toml` parser, single/multi-site workspace model, validation, and shared/per-site design-system resolver.
-- `src/config/manifest_tests.blood`: Hermetic unit tests for manifest parsing, duplicate-site rejection, validation, and design-system resolution.
-- Planned v0.1 modules: frontmatter/Markdown loader, 1P Blood UI component renderer, quality gates (`a11y`, `seo`, `lighthouse`, `slop`), imagegen adapters, deploy adapters (`cloudflare_pages`, `github_pages`), and optional `telltale.sock` telemetry client.
+All modules below exist and pass hermetic unit tests under `src/` (see the full table in [ARCHITECTURE.md](ARCHITECTURE.md#module-layout-src)):
+
+- `src/main.blood`: CLI entry point (`init`, `build`, `serve`, `mcp`, `media`, `release`, `verify-live`, `gate`, `run`, `version`, `help`).
+- `src/config/`: `manifest.blood` (strict `pulp.toml` parser & design resolver).
+- `src/content/`: `frontmatter.blood`, `markdown.blood`, `markdown_ids.blood`, `site_graph.blood`.
+- `src/design/`: `tokens.blood`, `components.blood`, `theme_loader.blood`.
+- `src/build/`: `compiler.blood`, `asset_manifest.blood`, `fonts.blood`, `hygiene_extract.blood`, `page_styles.blood`, `web_hygiene.blood`, `seo_files.blood`.
+- `src/gate/`: `a11y_seo.blood`, `a11y_seo_part2.blood`, `lighthouse_budget.blood`, `lighthouse_budget_part2.blood`, `sloptotal.blood`, `sloptotal_part2.blood`, `workspace_gate.blood`.
+- `src/media/`: `manifest.blood`, `planner.blood`, plus staged `providers.blood`, `cutaway_video.blood`.
+- `src/release/`: `state.blood`, `live_verify.blood`, plus staged `cloudflare.blood`, `github_pages.blood` (workflow renderer wired via `init`).
+- `src/scaffold/`: `init.blood` (`guard_not_engine_repo` & repo scaffolding).
+- `src/specialists/` & `src/runner/`: `packs.blood`, `packs_part2.blood`, `single_shot.blood`.
+- `src/mcp/`: `server.blood`, `tools.blood` (10 tools, 6 prompts, 6 resources).
+- `src/webui/`: `security.blood`, `views.blood`, `views_scorecards.blood`, `server.blood`.
+- `src/telemetry/`: staged `telltale.blood`.
