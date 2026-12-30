@@ -1,0 +1,314 @@
+namespace pulpcms.gate
+
+priv fn has_bare_wildcard(val: str) -> bool {
+    for tok in std.text.split(val, " ") {
+        let t = std.text.trim(tok)
+        if t == "*" || t == "http:*" || t == "https:*" { return true }
+    }
+    false
+}
+
+priv fn check_csp_directive(d: str, mut flags: [bool; 4], mut out: Vec<GateFinding>) {
+    let sp = std.text.find_byte_in(d, 0, d.len(), 32)
+    let name = std.text.ascii_lower_str(slice_str(d, 0, sp))
+    let val = std.text.ascii_lower_str(std.text.trim(slice_str(d, sp, d.len())))
+    if name == "default-src" {
+        flags[0] = true
+        if has_bare_wildcard(val) { push_f(mut out, .Hygiene, .Error, "_headers", "csp-wildcard", "CSP default-src must not use '*'") }
+    } else if name == "script-src" {
+        if val.contains("'unsafe-eval'") || val.contains("'unsafe-inline'") || has_bare_wildcard(val) {
+            push_f(mut out, .Hygiene, .Error, "_headers", "csp-unsafe-script", "CSP script-src disallows unsafe-inline/eval/'*'")
+        }
+    } else if name == "style-src" {
+        if val.contains("'unsafe-inline'") || val.contains("'unsafe-eval'") || has_bare_wildcard(val) {
+            push_f(mut out, .Hygiene, .Error, "_headers", "csp-unsafe-style", "CSP style-src disallows unsafe-inline/eval/'*'")
+        }
+    } else if name == "connect-src" {
+        flags[1] = true
+        if has_bare_wildcard(val) { push_f(mut out, .Hygiene, .Error, "_headers", "csp-connect-src", "CSP connect-src must not use '*'") }
+    } else if name == "object-src" && val == "'none'" { flags[2] = true }
+    else if name == "frame-ancestors" && (val == "'none'" || val == "'self'") { flags[3] = true }
+}
+
+priv fn audit_csp_value(csp: str, mut out: Vec<GateFinding>) {
+    let flags: [bool; 4] = [false, false, false, false]
+    if is_banned_tracker_str(csp) {
+        push_f(mut out, .Hygiene, .Error, "_headers", "banned-tracker-beacon", "CSP must not allowlist Cloudflare Insights beacon")
+    }
+    for part in std.text.split(csp, ";") {
+        let d = std.text.trim(part)
+        if !d.is_empty() { check_csp_directive(d, mut flags, mut out) }
+    }
+    if !flags[0] { push_f(mut out, .Hygiene, .Error, "_headers", "csp-default-src", "CSP missing default-src") }
+    if !flags[1] { push_f(mut out, .Hygiene, .Error, "_headers", "csp-connect-src", "CSP missing connect-src directive") }
+    if !flags[2] { push_f(mut out, .Hygiene, .Warning, "_headers", "csp-object-src", "CSP should set object-src 'none'") }
+    if !flags[3] { push_f(mut out, .Hygiene, .Warning, "_headers", "csp-frame-ancestors", "CSP should restrict frame-ancestors") }
+}
+
+priv fn record_header(line: str, mut flags: [bool; 7], mut out: Vec<GateFinding>) -> Option<str> {
+    let colon = std.text.find_byte_in(line, 0, line.len(), 58)
+    if colon >= line.len() { return .None }
+    let name = std.text.ascii_lower_str(std.text.trim(slice_str(line, 0, colon)))
+    let val = std.text.trim(slice_str(line, colon + 1, line.len()))
+    let vlow = std.text.ascii_lower_str(val)
+    if name == "content-security-policy" { return .Some(val) }
+    else if name == "strict-transport-security" && vlow.contains("max-age=") { flags[0] = true }
+    else if name == "x-content-type-options" && vlow == "nosniff" { flags[1] = true }
+    else if name == "referrer-policy" && !val.is_empty() { flags[2] = true }
+    else if name == "permissions-policy" && !val.is_empty() { flags[3] = true }
+    else if name == "x-frame-options" && (vlow == "deny" || vlow == "sameorigin") { flags[4] = true }
+    else if name == "cross-origin-opener-policy" && !val.is_empty() && vlow != "unsafe-none" { flags[5] = true }
+    else if name == "cross-origin-resource-policy" && !val.is_empty() { flags[6] = true }
+    else if name == "access-control-allow-origin" && val == "*" { push_f(mut out, .Hygiene, .Error, "_headers", "cors-wildcard", "unsafe CORS '*' default") }
+    .None
+}
+
+/// Audits `_headers` for strict CSP (incl. `connect-src`, no `style-src 'unsafe-inline'`), COOP/CORP,
+/// required security headers, and absence of unsafe wildcard defaults.
+pub fn audit_headers(content: str, mut out: Vec<GateFinding>) {
+    if std.text.trim(content).is_empty() { push_f(mut out, .Hygiene, .Error, "_headers", "headers-empty", "_headers missing or empty"); return () }
+    let csp = ""
+    let flags: [bool; 7] = [false, false, false, false, false, false, false]
+    for raw in std.text.lines(content) {
+        let line = std.text.trim(raw)
+        if !line.is_empty() && !line.starts_with("#") && !line.starts_with("/") {
+            match record_header(line, mut flags, mut out) { .Some(v) => csp = v, .None => () }
+        }
+    }
+    if csp.is_empty() { push_f(mut out, .Hygiene, .Error, "_headers", "csp-missing", "missing Content-Security-Policy") }
+    else { audit_csp_value(csp, mut out) }
+    if !flags[0] { push_f(mut out, .Hygiene, .Error, "_headers", "hsts-missing", "missing Strict-Transport-Security") }
+    if !flags[1] { push_f(mut out, .Hygiene, .Error, "_headers", "nosniff-missing", "missing X-Content-Type-Options: nosniff") }
+    if !flags[2] { push_f(mut out, .Hygiene, .Error, "_headers", "referrer-missing", "missing Referrer-Policy") }
+    if !flags[3] { push_f(mut out, .Hygiene, .Warning, "_headers", "permissions-missing", "missing Permissions-Policy") }
+    if !flags[4] { push_f(mut out, .Hygiene, .Warning, "_headers", "xfo-missing", "missing X-Frame-Options") }
+    if !flags[5] { push_f(mut out, .Hygiene, .Error, "_headers", "coop-missing", "missing strict Cross-Origin-Opener-Policy") }
+    if !flags[6] { push_f(mut out, .Hygiene, .Error, "_headers", "corp-missing", "missing Cross-Origin-Resource-Policy") }
+}
+
+priv fn extract_manifest_icon_srcs(t: str) -> Vec<str> {
+    let srcs = Vec.new<str>()
+    let ik = find_substr(t, "\"icons\"", 0)
+    if ik >= t.len() { return srcs }
+    let arr_s = std.text.find_byte_in(t, ik + 7, t.len(), 91)
+    let arr_e = std.text.find_byte_in(t, if arr_s < t.len() { arr_s + 1 } else { t.len() }, t.len(), 93)
+    if arr_s >= t.len() || arr_e >= t.len() { return srcs }
+    let arr = slice_str(t, arr_s + 1, arr_e)
+    let pos: u64 = 0
+    while pos < arr.len() {
+        let sk = find_substr(arr, "\"src\"", pos)
+        if sk >= arr.len() { break }
+        let colon = std.text.find_byte_in(arr, sk + 5, arr.len(), 58)
+        let q1 = std.text.find_byte_in(arr, if colon < arr.len() { colon + 1 } else { arr.len() }, arr.len(), 34)
+        let q2 = std.text.find_byte_in(arr, if q1 < arr.len() { q1 + 1 } else { arr.len() }, arr.len(), 34)
+        if q1 < arr.len() && q2 < arr.len() {
+            let v = std.text.trim(slice_str(arr, q1 + 1, q2))
+            if !v.is_empty() { srcs.push(v) }
+        }
+        pos = if q2 < arr.len() { q2 + 1 } else { arr.len() }
+    }
+    srcs
+}
+
+/// Audits `manifest.webmanifest` for JSON envelope, required keys, and non-empty `"icons"` declarations.
+pub fn audit_webmanifest(content: str, mut out: Vec<GateFinding>) {
+    let t = std.text.trim(content)
+    if t.is_empty() || !t.starts_with("{") || !t.ends_with("}") {
+        push_f(mut out, .Hygiene, .Error, "manifest.webmanifest", "manifest-invalid", "manifest.webmanifest must be JSON object"); return ()
+    }
+    for key in ["\"name\"", "\"short_name\"", "\"start_url\"", "\"display\""] {
+        if !t.contains(key) { push_f(mut out, .Hygiene, .Error, "manifest.webmanifest", "manifest-key", "missing ${key}") }
+    }
+    if extract_manifest_icon_srcs(t).is_empty() {
+        push_f(mut out, .Hygiene, .Error, "manifest.webmanifest", "manifest-icons", "manifest.webmanifest missing non-empty icons array")
+    }
+}
+
+/// Validates `manifest.webmanifest` icon references against emitted files in `known`.
+pub fn audit_webmanifest_with_known(content: str, known: Set<str>, mut out: Vec<GateFinding>) {
+    for src in extract_manifest_icon_srcs(std.text.trim(content)) {
+        check_ref_target("manifest.webmanifest", src, "manifest-icon-missing", known, mut out)
+    }
+}
+
+priv fn is_ai_bot_name(ua_low: str) -> bool {
+    ua_low == "*" || ua_low == "gptbot" || ua_low == "claudebot" || ua_low == "ccbot"
+        || ua_low == "google-extended" || ua_low == "bytespider" || ua_low == "applebot-extended"
+        || ua_low == "oai-searchbot" || ua_low == "claude-searchbot" || ua_low == "perplexitybot"
+        || ua_low == "anthropic-ai" || ua_low == "chatgpt-user"
+}
+
+/// Emits a warning when `robots.txt` blocks AI crawlers while `llms.txt` is published.
+pub fn audit_robots_llms_conflict(robots: str, llms: str, mut out: Vec<GateFinding>) {
+    if std.text.trim(robots).is_empty() || std.text.trim(llms).is_empty() { return () }
+    let in_ai = false
+    for raw in std.text.lines(robots) {
+        let line = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("user-agent:") {
+            in_ai = is_ai_bot_name(std.text.trim(slice_str(low, 11, low.len())))
+        } else if in_ai && low.starts_with("disallow:") {
+            let p = std.text.trim(slice_str(low, 9, low.len()))
+            if p == "/" || p == "/*" {
+                push_f(mut out, .Hygiene, .Warning, "robots.txt", "robots-ai-llms-conflict", "robots.txt blocks AI crawler(s) while llms.txt is published")
+                return ()
+            }
+        }
+    }
+}
+
+priv fn join_gate_path(base: str, child: str) -> str {
+    if base.is_empty() || base == "." { return child.clone() }
+    if child.is_empty() || child == "." { return base.clone() }
+    if base.ends_with("/") { "${base}${child}" } else { "${base}/${child}" }
+}
+
+priv fn collect_output_files(root: str, rel_dir: str, mut files: Vec<str>, mut out: Vec<GateFinding>) needs { std.sys.Fs } {
+    let full = join_gate_path(root, rel_dir)
+    let entries = try { std.sys.Fs.list(full)? } catch {
+        std.sys.IoError { .. } => { push_f(mut out, .Hygiene, .Error, full, "io-list", "failed to list output dir"); return () }
+    }
+    for entry in entries {
+        if !pulpcms.content.is_safe_rel_path(entry.name) { push_f(mut out, .Hygiene, .Error, entry.name, "unsafe-path", "unsafe path entry"); continue }
+        let rel = join_gate_path(rel_dir, entry.name)
+        if entry.kind == std.sys.FileKind.Symlink { push_f(mut out, .Hygiene, .Error, rel, "symlink-refused", "symlink refused") }
+        else if entry.kind == std.sys.FileKind.Dir { collect_output_files(root, rel, mut files, mut out) }
+        else if entry.kind == std.sys.FileKind.File { files.push(rel) }
+    }
+}
+
+priv fn read_safe_text(root: str, rel: str) -> str needs { std.sys.Fs } {
+    if !pulpcms.content.is_safe_rel_path(rel) { return "" }
+    try { std.sys.Fs.read_text(join_gate_path(root, rel))? } catch { _ => "" }
+}
+
+priv fn file_byte_len(root: str, rel: str) -> u64 needs { std.sys.Fs } {
+    if !pulpcms.content.is_safe_rel_path(rel) { return 0 }
+    try { let st = std.sys.Fs.lstat(join_gate_path(root, rel))?; if st.kind == std.sys.FileKind.File { st.len } else { 0 } } catch { _ => 0 }
+}
+
+priv fn push_contrast_issues(issues: [ContrastIssue], require_aaa: bool, mut seen: Set<str>, mut out: Vec<GateFinding>) {
+    let lvl = if require_aaa { "AAA" } else { "AA" }
+    for issue in issues {
+        let msg = "${issue.selector} (${issue.fg} on ${issue.bg}) fails WCAG ${lvl}"
+        let key = "${issue.path}|${msg}"
+        if !seen.contains(key) {
+            let _ = seen.insert(key)
+            push_f(mut out, .Contrast, .Error, issue.path, "wcag-contrast", msg)
+        }
+    }
+}
+
+priv fn audit_site_cross_checks(
+    html_docs: [(str, str)], css_docs: [(str, str)], css_map: Map<str, str>, known: Set<str>, require_aaa: bool, mut out: Vec<GateFinding>,
+) {
+    let page_ids = Map.new<str, Set<str>>()
+    let all_css = std.text.Builder.new()
+    let has_code_tag = false
+    for (rel, html) in html_docs {
+        let _ = page_ids.insert(rel.clone(), collect_page_ids(html))
+        if find_substr_ci(html, "<code", 0) < html.len() { has_code_tag = true }
+        let inline_css = extract_inline_styles(html)
+        if !inline_css.is_empty() { all_css.push_line(inline_css) }
+    }
+    let linked_vars = Map.new<str, str>()
+    let seen_contrast = Set.new<str>()
+    for (rel, css) in css_docs {
+        all_css.push_line(css)
+        audit_css_font_faces(rel, css, known, mut out)
+    }
+    for (rel, html) in html_docs {
+        audit_cross_page_fragments(rel, html, page_ids, mut out)
+        let page_vars = Map.new<str, str>()
+        for href in extract_stylesheet_hrefs(rel, html) {
+            match css_map.lookup(href) {
+                .Some(css) => {
+                    parse_css_custom_properties_into(css, mut page_vars)
+                    parse_css_custom_properties_into(css, mut linked_vars)
+                }
+                .None => (),
+            }
+        }
+        let inline_css = extract_inline_styles(html)
+        if !inline_css.is_empty() {
+            push_contrast_issues(audit_css_contrast_with_vars(rel, inline_css, page_vars, require_aaa), require_aaa, mut seen_contrast, mut out)
+        }
+    }
+    for (rel, css) in css_docs {
+        push_contrast_issues(audit_css_contrast_with_vars(rel, css, linked_vars, require_aaa), require_aaa, mut seen_contrast, mut out)
+    }
+    let combined = all_css.finish()
+    if (css_docs.len() > 0 || has_code_tag) && !has_code_overflow_wrap(combined) {
+        push_f(mut out, .A11y, .Error, "styles", "code-overflow-wrap", "missing overflow-wrap: anywhere for inline <code> elements")
+    }
+}
+
+priv fn audit_site_hygiene_files(output_dir: str, known: Set<str>, now_iso: str, mut out: Vec<GateFinding>) needs { std.sys.Fs } {
+    let robots = read_safe_text(output_dir, "robots.txt")
+    let llms = read_safe_text(output_dir, "llms.txt")
+    let manifest = read_safe_text(output_dir, "manifest.webmanifest")
+    audit_robots_txt(robots, mut out)
+    audit_sitemap_xml(read_safe_text(output_dir, "sitemap.xml"), mut out)
+    audit_llms_files(llms, read_safe_text(output_dir, "llms-full.txt"), mut out)
+    audit_robots_llms_conflict(robots, llms, mut out)
+    audit_security_txt(read_safe_text(output_dir, ".well-known/security.txt"), now_iso, mut out)
+    audit_headers(read_safe_text(output_dir, "_headers"), mut out)
+    audit_feed_xml(read_safe_text(output_dir, "feed.xml"), mut out)
+    audit_webmanifest(manifest, mut out)
+    audit_webmanifest_with_known(manifest, known, mut out)
+    audit_404_html(read_safe_text(output_dir, "404.html"), mut out)
+    if !known.contains("favicon.svg") && !known.contains("favicon.ico") && !known.contains("favicon.png") {
+        push_f(mut out, .Hygiene, .Error, "favicon", "favicon-missing", "missing root favicon.svg/ico/png asset")
+    }
+}
+
+// Single directory walk collecting audit findings, lstat byte sizes, HTML metrics, and slop prose.
+// Uses lstat().len so binary assets (MP4, images, fonts) are never read into memory.
+fn scan_output_dir(
+    output_dir: str, now_iso: str, require_aaa: bool, do_audit: bool, do_metrics: bool, do_slop: bool,
+) -> (Vec<GateFinding>, [u64; 8], bool, str) needs { std.sys.Fs } {
+    let out = Vec.new<GateFinding>(); let sizes: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let missing_vp = false; let prose = std.text.Builder.new()
+    if !pulpcms.content.is_safe_rel_path(output_dir) {
+        if do_audit { push_f(mut out, .Hygiene, .Error, output_dir, "unsafe-path", "unsafe output directory path") }
+        return (out, sizes, missing_vp, "")
+    }
+    let files = Vec.new<str>(); collect_output_files(output_dir, "", mut files, mut out)
+    let known = Set.new<str>()
+    let html_docs = Vec.new<(str, str)>()
+    let css_docs = Vec.new<(str, str)>()
+    let css_map = Map.new<str, str>()
+    if do_audit {
+        for f in files { let _ = known.insert(f.clone()) }
+        audit_site_hygiene_files(output_dir, known, now_iso, mut out)
+    }
+    for rel in files {
+        let low = std.text.ascii_lower_str(rel)
+        let bytes = if do_metrics { file_byte_len(output_dir, rel) } else { 0 }
+        sizes[4] = sizes[4] + bytes
+        if low.ends_with(".html") {
+            let html = read_safe_text(output_dir, rel)
+            if do_audit {
+                audit_html_page(rel, html, known, require_aaa, mut out)
+                html_docs.push((rel.clone(), html.clone()))
+            }
+            if do_metrics {
+                sizes[0] = sizes[0] + bytes; sizes[5] = sizes[5] + count_dom_elements(html)
+                sizes[7] = sizes[7] + count_images_missing_dims(html); sizes[6] = sizes[6] + count_blocking_scripts(html)
+                if !std.text.ascii_lower_str(html).contains("name=\"viewport\"") { missing_vp = true }
+            }
+            if do_slop && low != "404.html" { let body = strip_html_to_text(html); if !body.is_empty() { prose.push_line(body) } }
+        } else if low.ends_with(".css") {
+            sizes[1] = sizes[1] + bytes
+            if do_audit {
+                let css = read_safe_text(output_dir, rel)
+                css_docs.push((rel.clone(), css.clone()))
+                let _ = css_map.insert(rel.clone(), css)
+            }
+        } else if low.ends_with(".js") || low.ends_with(".mjs") { sizes[2] = sizes[2] + bytes }
+        else if is_image_ext(low) { sizes[3] = sizes[3] + bytes }
+    }
+    if do_audit { audit_site_cross_checks(html_docs, css_docs, css_map, known, require_aaa, mut out) }
+    (out, sizes, missing_vp, prose.finish())
+}

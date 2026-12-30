@@ -57,7 +57,7 @@ Write plain Markdown. Build once and ship deterministic HTML.
 }
 
 fn valid_headers_fixture() -> str {
-    "/*\n  Content-Security-Policy: default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=31536000; includeSubDomains\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  Permissions-Policy: camera=()\n  X-Frame-Options: DENY\n"
+    "/*\n  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=31536000; includeSubDomains\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  Permissions-Policy: camera=()\n  X-Frame-Options: DENY\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Resource-Policy: same-origin\n"
 }
 
 fn valid_security_txt_fixture() -> str {
@@ -128,50 +128,76 @@ test "html audit catches broken links, missing images, missing alt, unsafe schem
     let _ = known.insert("index.html")
     let _ = known.insert("guide/index.html")
     let _ = known.insert("hero.png")
+    let _ = known.insert("favicon.svg")
 
-    let bad_html = r#"<!doctype html>
+    let bad_html = r##"<!doctype html>
 <html>
 <head>
-  <title>Bad Page</title>
+  <title>Bad Page | Bad Page</title>
   <script type="application/ld+json">{"@type":"Article","headline":"x</script><script>alert(1)"}</script>
+  <script defer src="https://static.cloudflareinsights.com/beacon.min.js"></script>
 </head>
 <body>
   <a href="/missing/">Broken</a>
+  <a href="#missing-id">BadFrag</a>
   <a href="javascript:alert(1)">BadJS</a>
   <a href="../secret.txt">Traverse</a>
   <a href="/guide/">Valid Guide</a>
   <a href="https://example.org">External</a>
   <img src="nope.png">
   <img src="hero.png" alt="Hero">
+  <p><a href="/guide/">Unstyled CTA</a></p>
 </body>
-</html>"#
+</html>"##
     let out = Vec.new<GateFinding>()
     audit_html_page("index.html", bad_html, known, false, mut out)
+    assert(out.len() >= 19)
+    assert(count_errors(out) >= 1)
     assert(has_rule(out, "html-lang"))
     assert(has_rule(out, "landmark-main"))
     assert(has_rule(out, "heading-h1"))
     assert(has_rule(out, "broken-link"))
+    assert(has_rule(out, "broken-fragment"))
     assert(has_rule(out, "unsafe-uri-scheme"))
     assert(has_rule(out, "unsafe-ref-path"))
     assert(has_rule(out, "img-alt"))
+    assert(has_rule(out, "img-dimensions"))
     assert(has_rule(out, "broken-image"))
+    assert(has_rule(out, "favicon-missing"))
+    assert(has_rule(out, "banned-tracker-beacon"))
+    assert(has_rule(out, "unstyled-cta-paragraph"))
+    assert(has_rule(out, "title-duplicate-suffix"))
     assert(has_rule(out, "meta-description"))
     assert(has_rule(out, "canonical"))
     assert(has_rule(out, "opengraph"))
     assert(has_rule(out, "twitter-card"))
     assert(has_rule(out, "json-ld-invalid"))
 
-    let raw_script = "<!doctype html><html lang=\"en\"><head><meta name=\"description\" content=\"ok\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"t\"><meta property=\"og:description\" content=\"d\"><meta property=\"og:url\" content=\"https://a.example/\"><meta property=\"og:type\" content=\"website\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"t\"><meta name=\"twitter:description\" content=\"d\"><script type=\"application/ld+json\">{\"a\":\"<script>x\"}</script></head><body><main><h1>Hi</h1></main></body></html>"
+    let head_ok = r#"<title>Docs | Site</title><link rel="icon" href="/favicon.svg"><meta name="description" content="ok"><link rel="canonical" href="https://a.example/"><meta property="og:title" content="t"><meta property="og:description" content="d"><meta property="og:url" content="https://a.example/"><meta property="og:type" content="website"><meta name="twitter:card" content="summary"><meta name="twitter:title" content="t"><meta name="twitter:description" content="d">"#
+    let doc_pre = r#"<!doctype html><html lang="en"><head>"#
+    let raw_mid = r#"<script type="application/ld+json">{"a":"<script>x"}</script></head><body><main><h1>Hi</h1></main></body></html>"#
+    let raw_script = "${doc_pre}${head_ok}${raw_mid}"
     let rs_out = Vec.new<GateFinding>()
     audit_html_page("index.html", raw_script, known, false, mut rs_out)
+    assert(rs_out.len() >= 1)
     assert(has_rule(rs_out, "json-ld-unescaped"))
 
-    let raw_sep = "<!doctype html><html lang=\"en\"><head><meta name=\"description\" content=\"ok\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"t\"><meta property=\"og:description\" content=\"d\"><meta property=\"og:url\" content=\"https://a.example/\"><meta property=\"og:type\" content=\"website\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"t\"><meta name=\"twitter:description\" content=\"d\"><script type=\"application/ld+json\">{\"a\":\"b\u{2028}c\"}</script></head><body><main><h1>Hi</h1></main></body></html>"
+    let sep_b = std.bytes.Bytes.new()
+    sep_b.push_byte(226); sep_b.push_byte(128); sep_b.push_byte(168)
+    let sep_ch = try { sep_b.to_str()? } catch { _ => "" }
+    let q = try { let qb = std.bytes.Bytes.new(); qb.push_byte(34); qb.to_str()? } catch { _ => "" }
+    let sep_mid = r#"<script type="application/ld+json">{"a":"#
+    let sep_end = r#"}</script></head><body><main><h1>Hi</h1></main></body></html>"#
+    let raw_sep = "${doc_pre}${head_ok}${sep_mid}${q}b${sep_ch}c${q}${sep_end}"
     let sep_out = Vec.new<GateFinding>()
     audit_html_page("index.html", raw_sep, known, false, mut sep_out)
+    assert(sep_out.len() >= 1)
     assert(has_rule(sep_out, "json-ld-line-sep"))
 
-    let safe_ld = "<!doctype html><html lang=\"en\"><head><meta name=\"description\" content=\"ok\"><link rel=\"canonical\" href=\"https://a.example/\"><meta property=\"og:title\" content=\"t\"><meta property=\"og:description\" content=\"d\"><meta property=\"og:url\" content=\"https://a.example/\"><meta property=\"og:type\" content=\"website\"><meta name=\"twitter:card\" content=\"summary\"><meta name=\"twitter:title\" content=\"t\"><meta name=\"twitter:description\" content=\"d\"><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"headline\":\"\\u003c/script\\u003e\"}</script></head><body><main><h1>Hi</h1></main></body></html>"
+    let bs = try { let bb = std.bytes.Bytes.new(); bb.push_byte(92); bb.to_str()? } catch { _ => "" }
+    let safe_ld_pre = "<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"headline\":"
+    let safe_body = "}</script></head><body><main id=\"top-sec\"><h1>Hi</h1><a href=\"#top-sec\">Jump</a><img src=\"hero.png\" alt=\"Hero\" width=\"640\" height=\"360\"><div class=\"pulp-cta-row\"><a class=\"pulp-btn pulp-btn-primary\" href=\"/guide/\">Go</a></div><p>We do not load cloudflareinsights or beacon.min.js here.</p></main></body></html>"
+    let safe_ld = "${doc_pre}${head_ok}${safe_ld_pre}${q}${bs}u003c/script${bs}u003e${q}${safe_body}"
     let ok_out = Vec.new<GateFinding>()
     audit_html_page("index.html", safe_ld, known, false, mut ok_out)
     assert(count_errors(ok_out) == 0)
@@ -186,7 +212,7 @@ test "web hygiene and ai-discovery audits validate robots, sitemap, llms, securi
     audit_security_txt(valid_security_txt_fixture(), now, mut good)
     audit_headers(valid_headers_fixture(), mut good)
     audit_feed_xml("<rss version=\"2.0\"><channel><title>T</title><link>https://gatetest.example/</link></channel></rss>", mut good)
-    audit_webmanifest("{\"name\":\"A\",\"short_name\":\"A\",\"start_url\":\"/\",\"display\":\"standalone\"}", mut good)
+    audit_webmanifest("{\"name\":\"A\",\"short_name\":\"A\",\"start_url\":\"/\",\"display\":\"standalone\",\"icons\":[{\"src\":\"/favicon.svg\",\"sizes\":\"any\"}]}", mut good)
     audit_404_html("<h1>404 Not found</h1><a href=\"/\">Home</a>", mut good)
     assert(count_errors(good) == 0)
 
@@ -196,9 +222,9 @@ test "web hygiene and ai-discovery audits validate robots, sitemap, llms, securi
     audit_llms_files("", "   ", mut bad)
     audit_security_txt("Contact: http://insecure.example\nExpires: 2026-01-01T00:00:00Z\n", now, mut bad)
     audit_security_txt("Contact: mailto:sec@example.org\nExpires: not-a-date\n", now, mut bad)
-    audit_headers("/*\n  Content-Security-Policy: default-src *; script-src 'unsafe-inline' 'unsafe-eval'\n  Access-Control-Allow-Origin: *\n", mut bad)
+    audit_headers("/*\n  Content-Security-Policy: default-src *; script-src 'unsafe-inline' 'unsafe-eval' https://static.cloudflareinsights.com; style-src 'unsafe-inline'\n  Cross-Origin-Opener-Policy: unsafe-none\n  Access-Control-Allow-Origin: *\n", mut bad)
     audit_feed_xml("<broken/>", mut bad)
-    audit_webmanifest("{\"name\":\"OnlyName\"}", mut bad)
+    audit_webmanifest("{\"name\":\"OnlyName\",\"icons\":[]}", mut bad)
     audit_404_html("<p>Oops</p>", mut bad)
 
     assert(has_rule(bad, "robots-sitemap"))
@@ -210,12 +236,18 @@ test "web hygiene and ai-discovery audits validate robots, sitemap, llms, securi
     assert(has_rule(bad, "security-txt-expires-format"))
     assert(has_rule(bad, "csp-wildcard"))
     assert(has_rule(bad, "csp-unsafe-script"))
+    assert(has_rule(bad, "csp-unsafe-style"))
+    assert(has_rule(bad, "csp-connect-src"))
+    assert(has_rule(bad, "coop-missing"))
+    assert(has_rule(bad, "corp-missing"))
+    assert(has_rule(bad, "banned-tracker-beacon"))
     assert(has_rule(bad, "cors-wildcard"))
     assert(has_rule(bad, "hsts-missing"))
     assert(has_rule(bad, "nosniff-missing"))
     assert(has_rule(bad, "referrer-missing"))
     assert(has_rule(bad, "feed-invalid"))
     assert(has_rule(bad, "manifest-key"))
+    assert(has_rule(bad, "manifest-icons"))
     assert(has_rule(bad, "404-copy"))
 
     // Timezone offset handling: 2026-12-30T22:37:32+11:00 equals now (not strictly future).
@@ -295,5 +327,78 @@ test "lighthouse static scoring estimates cwv and enforces budgets and end-to-en
         assert(has_rule(heavy_lh.findings, "budget-js"))
         assert(has_rule(heavy_lh.findings, "cwv-cls"))
         assert(has_rule(heavy_lh.findings, "blocking-scripts"))
+    }
+}
+
+test "permanent fail-closed gates catch inherited contrast, fonts, overflow-wrap, title dedupe, cross-frags, manifest icons, and robots-llms conflict" {
+    let inh_css = ":root { --pulp-bg: #FAF7F2; --pulp-surface: #F2EDE4; }\na { color: #94a3b8; }\nbody { color: #777777; }\nheader { color: #aaaaaa; }\nfooter { color: #bbbbbb; }\n"
+    let inh_aa = audit_css_contrast("site.css", inh_css, false)
+    assert(inh_aa.len() >= 8)
+    let aaa_only = ":root { --pulp-bg: #ffffff; --pulp-surface: #f8fafc; }\na { color: #595959; }\n"
+    assert(audit_css_contrast("aa.css", aaa_only, false).is_empty())
+    let aaa_issues = audit_css_contrast("aa.css", aaa_only, true)
+    assert(aaa_issues.len() == 1)
+    assert(aaa_issues[0].bg == "var(--pulp-surface)")
+
+    assert(has_code_overflow_wrap(":not(pre) > code { overflow-wrap: anywhere; }"))
+    assert(!has_code_overflow_wrap("pre code { overflow-wrap: anywhere; }"))
+    assert(!has_code_overflow_wrap("code { word-break: normal; }"))
+
+    let known = Set.new<str>()
+    let _ = known.insert("fonts/ok.woff2")
+    let f_out = Vec.new<GateFinding>()
+    audit_css_font_faces("assets/app.css", "@font-face { src: url(\"/fonts/ok.woff2\") format(\"woff2\"); }", known, mut f_out)
+    assert(count_errors(f_out) == 0)
+    audit_css_font_faces("assets/app.css", "@font-face { src: url(\"/fonts/missing.woff2\"); } @font-face { src: url(\"/fonts/raw.ttf\"); }", known, mut f_out)
+    assert(has_rule(f_out, "font-missing"))
+    assert(has_rule(f_out, "font-face-no-woff2"))
+
+    let dup_out = Vec.new<GateFinding>()
+    let head = r#"<link rel="icon" href="/favicon.svg"><meta name="description" content="d"><link rel="canonical" href="https://a.example/"><meta property="og:title" content="t"><meta property="og:description" content="d"><meta property="og:url" content="https://a.example/"><meta property="og:type" content="website"><meta name="twitter:card" content="summary"><meta name="twitter:title" content="t"><meta name="twitter:description" content="d">"#
+    let _ = known.insert("favicon.svg")
+    let dup_pre = r#"<!doctype html><html lang="en"><head><title>Home — Docs — Home</title>"#
+    let dup_post = r#"</head><body><main><h1>H</h1></main></body></html>"#
+    audit_html_page("a.html", "${dup_pre}${head}${dup_post}", known, false, mut dup_out)
+    assert(has_rule(dup_out, "title-duplicate-suffix"))
+    for f in dup_out { if f.rule == "title-duplicate-suffix" { assert(f.severity == Severity.Error) } }
+
+    let rl_warn = Vec.new<GateFinding>()
+    audit_robots_llms_conflict("User-agent: GPTBot\nDisallow: /\n", "# Site\n", mut rl_warn)
+    assert(has_rule(rl_warn, "robots-ai-llms-conflict"))
+    assert(count_errors(rl_warn) == 0)
+    let rl_ok = Vec.new<GateFinding>()
+    audit_robots_llms_conflict("User-agent: GPTBot\nAllow: /\n", "# Site\n", mut rl_ok)
+    assert(rl_ok.is_empty())
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site/assets")?
+        std.sys.Fs.make_dir_all("site/.well-known")?
+        std.sys.write_text("site/robots.txt", "User-agent: GPTBot\nDisallow: /\nSitemap: https://a.example/sitemap.xml\n")?
+        std.sys.write_text("site/sitemap.xml", "<urlset><url><loc>https://a.example/</loc></url></urlset>")?
+        std.sys.write_text("site/llms.txt", "# Site\n")?
+        std.sys.write_text("site/llms-full.txt", "# Full\n")?
+        std.sys.write_text("site/.well-known/security.txt", valid_security_txt_fixture())?
+        std.sys.write_text("site/_headers", valid_headers_fixture())?
+        std.sys.write_text("site/feed.xml", "<rss><channel><title>T</title><link>https://a.example/</link></channel></rss>")?
+        std.sys.write_text("site/manifest.webmanifest", "{\"name\":\"A\",\"short_name\":\"A\",\"start_url\":\"/\",\"display\":\"standalone\",\"icons\":[{\"src\":\"/missing-icon.png\"}]}")?
+        std.sys.write_text("site/404.html", "<!doctype html><html lang=\"en\"><head><title>404</title><link rel=\"icon\" href=\"/missing.svg\"></head><body><main><h1>404 Not found</h1><p><a href=\"/\">Home</a></p></main></body></html>")?
+        std.sys.write_text("site/assets/theme.css", ":root { --pulp-bg: #FAF7F2; --pulp-surface: #F2EDE4; }\n")?
+        std.sys.write_text("site/assets/app.css", "a { color: #ff8fa3; }\n@font-face { src: url(\"/fonts/nope.woff2\"); }\n")?
+        let g_pre = r#"<!doctype html><html lang="en"><head><title>Guide | Site</title>"#
+        let g_post = r#"</head><body><main><h1 id="real">Guide</h1></main></body></html>"#
+        std.sys.write_text("site/guide.html", "${g_pre}${head}${g_post}")?
+        let i_pre = r#"<!doctype html><html lang="en"><head><title>Home | Site</title>"#
+        let i_post = r#"<link rel="stylesheet" href="/assets/theme.css"><link rel="stylesheet" href="/assets/app.css"><link rel="preload" as="font" href="/fonts/nope.woff2"></head><body><main><h1>Hi</h1><a href="/guide.html#ghost">Bad</a></main></body></html>"#
+        std.sys.write_text("site/index.html", "${i_pre}${head}${i_post}")?
+        let rep = audit_output_dir("site", "2026-12-30T11:37:32Z", false)
+        assert(!rep.passed)
+        assert(has_rule(rep.findings, "wcag-contrast"))
+        assert(has_rule(rep.findings, "broken-fragment"))
+        assert(has_rule(rep.findings, "font-missing"))
+        assert(has_rule(rep.findings, "code-overflow-wrap"))
+        assert(has_rule(rep.findings, "favicon-missing"))
+        assert(has_rule(rep.findings, "broken-favicon"))
+        assert(has_rule(rep.findings, "manifest-icon-missing"))
+        assert(has_rule(rep.findings, "robots-ai-llms-conflict"))
     }
 }
