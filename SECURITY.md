@@ -66,7 +66,7 @@ Compiled sites emit conservative defaults in `_headers` (`Content-Security-Polic
 
 ## Known Limitations
 
-- **Blocking Unix socket connect:** In Blood `0.0.26`, `std.sys.Unix.connect` does not accept an `O_NONBLOCK` connect flag. PulpCMS switches the socket to non-blocking mode immediately after connect for send, best-effort receive, and close.
+- **Blocking Unix socket connect:** In Blood `0.0.27`, `std.sys.Unix.connect` does not accept an `O_NONBLOCK` connect flag. PulpCMS switches the socket to non-blocking mode immediately after connect for send, best-effort receive, and close.
 - **Operator Web UI scope:** `pulpcms serve` provides no user accounts, TLS termination, or remote authentication and must never be exposed beyond the local loopback interface.
 - **Inline `<style>` on generated static pages:** Emitted static HTML pages embed resolved CSS custom properties in `<style>`, so the default static `_headers` CSP allows `style-src 'self' 'unsafe-inline'` while keeping `script-src 'self'` and `object-src 'none'`.
 
