@@ -1,0 +1,186 @@
+namespace pulpcms.runner
+
+priv layer EngineSubdirFs: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == "." { "/engine/src" } else { std.sys.Fs.resolve(path)? }
+    }
+    ..
+}
+
+priv layer SiteCwdFs: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == "." { "/work/site" } else { std.sys.Fs.resolve(path)? }
+    }
+    ..
+}
+
+priv fn seed_valid_site(root: str) needs { std.sys.Fs } {
+    let manifest = "[workspace]\nname = \"demo\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n[sites.main]\ntitle = \"Demo\"\nbase_url = \"https://demo.example\"\ndeploy_target = \"cloudflare_pages\"\n"
+    let page = "---\ntitle: Demo\nslug: index\ndate: 2026-01-01\nstatus: published\n---\nThis release delivers deterministic static builds with 100% reproducible Markdown inputs and clear structure for https://demo.example.\n"
+    let _ = try { std.sys.Fs.make_dir_all("${root}/content")? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/pulp.toml", manifest)? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/content/index.md", page)? } catch { _ => () }
+}
+
+priv fn seed_poor_site(root: str) needs { std.sys.Fs } {
+    let manifest = "[workspace]\nname = \"poor\"\ncontent_dir = \"content\"\noutput_dir = \"dist\"\nassets_dir = \"assets\"\n[sites.main]\ntitle = \"Poor\"\nbase_url = \"https://poor.example\"\ndeploy_target = \"cloudflare_pages\"\n"
+    let page = "<html><body><h1>Hello</h1></body></html>"
+    let _ = try { std.sys.Fs.make_dir_all("${root}/content")? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/pulp.toml", manifest)? } catch { _ => () }
+    let _ = try { std.sys.write_text("${root}/content/index.md", page)? } catch { _ => () }
+}
+
+test "parses run CLI flags and rejects invalid or unsafe arguments" {
+    let opts = parse_run_args([
+        "--specialist", "content",
+        "--repo", "/work/site",
+        "--config", "custom.toml",
+        "--site", "docs",
+        "--target", "content/guide.md",
+        "--threshold", "60",
+        "--now", "2026-12-30T10:00:00Z",
+        "--out", ".pulpcms/runs/custom.json",
+        "--dry-run",
+        "--json",
+    ])?
+    assert(opts.specialist == "content")
+    assert(opts.repo == "/work/site")
+    assert(opts.config_path == "custom.toml")
+    assert(opts.site_id == "docs")
+    assert(opts.target_path == "content/guide.md")
+    assert(opts.threshold == 60)
+    assert(opts.now_iso == "2026-12-30T10:00:00Z")
+    assert(opts.out_path == ".pulpcms/runs/custom.json")
+    assert(opts.dry_run)
+    assert(opts.as_json)
+
+    let eq = parse_run_args(["--specialist=web_design", "--threshold=80"])?
+    assert(eq.specialist == "web_design")
+    assert(eq.repo == ".")
+    assert(eq.threshold == 80)
+
+    let e_miss = try { let _ = parse_run_args([])?; RunnerError.UnsafePath { path: "" } } catch { e => e }
+    assert(e_miss is RunnerError.InvalidArg { .. })
+
+    let e_dup = try {
+        let _ = parse_run_args(["--specialist", "seo", "--specialist=art"])?
+        RunnerError.UnsafePath { path: "" }
+    } catch { e => e }
+    assert(e_dup is RunnerError.InvalidArg { .. })
+
+    let e_role = try {
+        let _ = parse_run_args(["--specialist", "unknown-role"])?
+        RunnerError.UnsafePath { path: "" }
+    } catch { e => e }
+    assert(e_role == RunnerError.UnknownSpecialist { role: "unknown-role" })
+
+    let e_thresh = try {
+        let _ = parse_run_args(["--specialist", "seo", "--threshold", "101"])?
+        RunnerError.UnsafePath { path: "" }
+    } catch { e => e }
+    assert(e_thresh is RunnerError.InvalidArg { .. })
+
+    let e_trav = try {
+        let _ = parse_run_args(["--specialist", "content", "--target", "../secret.md"])?
+        RunnerError.UnsafePath { path: "" }
+    } catch { e => e }
+    assert(e_trav == RunnerError.UnsafePath { path: "../secret.md" })
+
+    let e_repo_trav = try {
+        let _ = parse_run_args(["--specialist", "content", "--repo", "../escape"])?
+        RunnerError.UnsafePath { path: "" }
+    } catch { e => e }
+    assert(e_repo_trav == RunnerError.UnsafePath { path: "../escape" })
+}
+
+test "refuses to execute against the bordersquirrel_pulpcms engine repository or subdirectory" {
+    provide { std.sys.MemFs } {
+        let _ = try { std.sys.Fs.make_dir_all("/engine/src")? } catch { _ => () }
+        let _ = try {
+            std.sys.write_text("/engine/package.blood", "Package { name: \"bordersquirrel_pulpcms\" }")?
+        } catch { _ => () }
+        let _ = try { std.sys.write_text("/engine/pulp.toml", "[workspace]\nname = \"x\"\n")? } catch { _ => () }
+
+        let root_err = try {
+            let _ = execute_single_shot(RunOptions { specialist: "content", repo: "/engine" })?
+            RunnerError.NotFound { path: "" }
+        } catch { e => e }
+        assert(root_err == RunnerError.InsideEngineRepo { marker_path: "/engine/package.blood" })
+
+        provide { EngineSubdirFs } {
+            let sub_err = try {
+                let _ = execute_single_shot(RunOptions { specialist: "content", repo: "." })?
+                RunnerError.NotFound { path: "" }
+            } catch { e => e }
+            assert(sub_err == RunnerError.InsideEngineRepo { marker_path: "/engine/package.blood" })
+        }
+    }
+}
+
+test "executes single-shot content specialist and persists JSON report on MemFs" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/work/site")
+        provide { SiteCwdFs } {
+            let report = execute_single_shot(RunOptions {
+                specialist: "content",
+                repo: "/work/site",
+                threshold: 70,
+            })?
+            assert(report.specialist == "content")
+            assert(report.site_id == "main")
+            assert(report.target_path == "content/index.md")
+            assert(report.passed)
+            assert(report.verdict.passed)
+            assert(!report.gates_ran)
+            assert(report.report_path == "/work/site/.pulpcms/runs/content.json")
+
+            let saved = std.sys.Fs.read_text("/work/site/.pulpcms/runs/content.json")?
+            assert(saved.contains("\"specialist\": \"content\""))
+            assert(saved.contains("\"passed\": true"))
+            assert(saved.contains("\"verdict\":"))
+        }
+    }
+}
+
+test "dry-run avoids writing report file and failing rubric returns exit code 1" {
+    provide { std.sys.MemFs } {
+        seed_poor_site("/work/poor")
+        let (code, stdout, stderr) = run_single_shot_cli([
+            "--specialist", "seo",
+            "--repo", "/work/poor",
+            "--threshold", "90",
+            "--dry-run",
+            "--json",
+        ])
+        assert(code == 1)
+        assert(stderr.is_empty())
+        assert(stdout.contains("\"specialist\": \"seo\""))
+        assert(stdout.contains("\"passed\": false"))
+        assert(stdout.contains("\"report_path\": \"\""))
+        let exists = try { std.sys.Fs.exists("/work/poor/.pulpcms/runs/seo.json")? } catch { _ => false }
+        assert(!exists)
+    }
+}
+
+test "run CLI handles help, parse errors, missing manifest, and unknown site" {
+    provide { std.sys.MemFs } {
+        let (hc, hs, he) = run_single_shot_cli(["--help"])
+        assert(hc == 0 && hs.contains("pulpcms run --specialist") && he.is_empty())
+
+        let (bc, bs, be) = run_single_shot_cli(["--bogus"])
+        assert(bc == 2 && bs.is_empty() && be.contains("unknown flag"))
+
+        let _ = try { std.sys.Fs.make_dir_all("/work/empty")? } catch { _ => () }
+        let (mc, _, me) = run_single_shot_cli(["--specialist", "content", "--repo", "/work/empty"])
+        assert(mc == 1 && me.contains("NotFound"))
+
+        seed_valid_site("/work/site2")
+        let (sc, _, se) = run_single_shot_cli([
+            "--specialist", "content",
+            "--repo", "/work/site2",
+            "--site", "missing",
+            "--dry-run",
+        ])
+        assert(sc == 1 && se.contains("SiteNotFound"))
+    }
+}

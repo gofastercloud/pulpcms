@@ -1,30 +1,365 @@
 namespace pulpcms
 
+/// Returns the PulpCMS package version string.
 pub fn version() -> str {
     "0.1.0"
 }
 
+/// Returns the top-level CLI usage summary.
 pub fn usage() -> str {
-    "pulpcms 0.1.0 — Git-native static CMS\nUsage: pulpcms [--version | --help]\n"
+    "pulpcms 0.1.0 — Git-native static CMS\nUsage: pulpcms [--repo <path>] <command> [args]\n\nCommands:\n  init      Scaffold a standalone content repository\n  build     Compile configured site(s) to static HTML/assets\n  serve     Start the local Operator & Approval Web UI\n  mcp       Serve JSON-RPC 2.0 MCP tools over stdio\n  media     Plan media assets (plan --content --assets --design --manifest --provider)\n  release   Approve or reject a staged release record\n  gate      Evaluate a11y, SEO, Lighthouse, and SlopTotal gates\n  run       Run a single-shot specialist check (--specialist <role>)\n  version   Print version information\n  help      Show this help message\n"
 }
 
+priv struct GlobalCli {
+    repo: str = ".",
+    verb: str = "",
+    rest: Vec<str> = Vec.new(),
+    show_version: bool = false,
+    show_help: bool = false,
+}
+
+priv fn join_repo_path(repo: str, rel: str) -> str {
+    if repo.is_empty() || repo == "." || rel.starts_with("/") { return rel.clone() }
+    if repo == "/" { return "/${rel}" }
+    if repo.ends_with("/") { "${repo}${rel}" } else { "${repo}/${rel}" }
+}
+
+priv fn parse_global_args(args: [str]) -> Result<GlobalCli, str> {
+    let cli = GlobalCli {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--repo" {
+            if i + 1 >= args.len() { return .Err("missing value for '--repo'") }
+            if !pulpcms.runner.is_safe_repo_path(args[i + 1]) { return .Err("unsafe '--repo' path '${args[i + 1]}'") }
+            cli.repo = args[i + 1].clone()
+            i = i + 2
+        } else if arg.starts_with("--repo=") {
+            let .Some((_, val)) = pulpcms.runner.split_eq_flag(arg) else { return .Err("malformed '--repo' flag") }
+            if !pulpcms.runner.is_safe_repo_path(val) { return .Err("unsafe '--repo' path '${val}'") }
+            cli.repo = val
+            i = i + 1
+        } else if cli.verb.is_empty() && (arg == "--version" || arg == "-V" || arg == "version") {
+            cli.show_version = true
+            return .Ok(cli)
+        } else if cli.verb.is_empty() && (arg == "--help" || arg == "-h" || arg == "help") {
+            cli.show_help = true
+            return .Ok(cli)
+        } else if cli.verb.is_empty() {
+            if arg.starts_with("-") { return .Err("unknown global flag '${arg}'") }
+            cli.verb = arg.clone()
+            i = i + 1
+        } else {
+            cli.rest.push(arg.clone())
+            i = i + 1
+        }
+    }
+    .Ok(cli)
+}
+
+priv fn has_flag(args: [str], long_flag: str, short_flag: str) -> bool {
+    for arg in args {
+        if arg == long_flag || (!short_flag.is_empty() && arg == short_flag) || arg.starts_with("${long_flag}=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_flag_value(args: [str], long_flag: str, short_flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if (arg == long_flag || (!short_flag.is_empty() && arg == short_flag)) && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        if arg.starts_with("${long_flag}=") {
+            match pulpcms.runner.split_eq_flag(arg) {
+                .Some((_, val)) => return .Some(val),
+                .None => return .None,
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == 47 {
+            if i == 0 { return "/" }
+            return try { std.text.from_utf8_slice(path[0..i])? } catch { _ => "." }
+        }
+    }
+    "."
+}
+
+priv fn refuse_engine_repo(target_dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let err: Option<str> = try {
+        pulpcms.scaffold.guard_not_engine_repo(target_dir)?
+        .None
+    } catch { e => .Some("${e}") }
+    match err {
+        .Some(msg) => {
+            std.sys.Stdio.eprintln("pulpcms: refused to mutate engine repository: ${msg}")
+            false
+        }
+        .None => true,
+    }
+}
+
+priv fn with_default_config(repo: str, args: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if repo != "." && !has_flag(args, "--config", "-c") {
+        out.push("--config")
+        out.push(join_repo_path(repo, "pulp.toml"))
+    }
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+priv fn dispatch_init(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<str>()
+    let saw_pos = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--deploy" && i + 1 < args.len() {
+            out.push(a.clone())
+            out.push(args[i + 1].clone())
+            i = i + 2
+        } else if a.starts_with("-") {
+            out.push(a.clone())
+            i = i + 1
+        } else {
+            saw_pos = true
+            out.push(join_repo_path(repo, a))
+            i = i + 1
+        }
+    }
+    if !saw_pos && repo != "." { out.push(repo.clone()) }
+    pulpcms.scaffold.run_init_command(out)
+}
+
+priv fn dispatch_media(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() || args[0] != "plan" {
+        std.sys.Stdio.eprintln("usage: pulpcms media plan [--content <dir>] [--assets <dir>] [--design <path>] [--manifest <path>] [--provider <name>] [--site <id>] [--json]")
+        return 2
+    }
+    let content_dir = "content"
+    let assets_dir = "assets"
+    let design_path = "DESIGN.md"
+    let manifest_path = "assets/manifest.json"
+    let provider_name = ""
+    let site_id = ""
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            as_json = true
+            i = i + 1
+        } else if i + 1 >= args.len() {
+            std.sys.Stdio.eprintln("pulpcms media plan: missing value for '${arg}'")
+            return 2
+        } else {
+            let val = args[i + 1].clone()
+            match arg {
+                "--content" => content_dir = val,
+                "--assets" => assets_dir = val,
+                "--design" => design_path = val,
+                "--manifest" => manifest_path = val,
+                "--provider" => {
+                    if pulpcms.media.parse_provider_name(val) is .None {
+                        std.sys.Stdio.eprintln("pulpcms media plan: unknown provider '${val}'")
+                        return 2
+                    }
+                    provider_name = val
+                }
+                "--site" => site_id = val,
+                _ => {
+                    std.sys.Stdio.eprintln("pulpcms media plan: unknown flag '${arg}'")
+                    return 2
+                }
+            }
+            i = i + 2
+        }
+    }
+    let forwarded = Vec.new<str>()
+    forwarded.push("--content"); forwarded.push(join_repo_path(repo, content_dir))
+    forwarded.push("--assets"); forwarded.push(join_repo_path(repo, assets_dir))
+    forwarded.push("--design"); forwarded.push(join_repo_path(repo, design_path))
+    forwarded.push("--manifest"); forwarded.push(join_repo_path(repo, manifest_path))
+    if !provider_name.is_empty() { forwarded.push("--provider"); forwarded.push(provider_name) }
+    if !site_id.is_empty() { forwarded.push("--site"); forwarded.push(site_id) }
+    if as_json { forwarded.push("--json") }
+    pulpcms.media.run_media_plan_command(forwarded)
+}
+
+priv fn dispatch_release(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let target = match find_flag_value(args, "--dir", "") {
+        .Some(d) => d,
+        .None => repo.clone(),
+    }
+    if !refuse_engine_repo(target) { return 1 }
+    let forwarded = Vec.new<str>()
+    if !args.is_empty() { forwarded.push(args[0].clone()) }
+    if repo != "." && !has_flag(args, "--dir", "") {
+        forwarded.push("--dir")
+        forwarded.push(join_repo_path(repo, pulpcms.release.RELEASE_STATE_DIR))
+    }
+    let i: u64 = 1
+    while i < args.len() { forwarded.push(args[i].clone()); i = i + 1 }
+    pulpcms.release.run_release_command(forwarded)
+}
+
+priv struct GateCliOpts {
+    cfg_path: str,
+    site_id: str = "",
+    out_override: str = "",
+    now_iso: str = pulpcms.runner.DEFAULT_NOW_ISO,
+    require_aaa: bool = false,
+    as_json: bool = false,
+}
+
+priv fn parse_gate_args(repo: str, args: [str]) -> Result<GateCliOpts, str> {
+    let opts = GateCliOpts { cfg_path: join_repo_path(repo, "pulp.toml") }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--aaa" { opts.require_aaa = true; i = i + 1; continue }
+        if arg == "--json" { opts.as_json = true; i = i + 1; continue }
+        if i + 1 >= args.len() { return .Err("missing value for '${arg}'") }
+        let val = args[i + 1].clone()
+        match arg {
+            "--config" | "-c" => opts.cfg_path = val,
+            "--site" | "-s" => opts.site_id = val,
+            "--output" | "-o" => opts.out_override = val,
+            "--now" => opts.now_iso = val,
+            _ => return .Err("unknown flag '${arg}'"),
+        }
+        i = i + 2
+    }
+    .Ok(opts)
+}
+
+priv fn format_gate_line(selected: str, sum: pulpcms.gate.SiteGateSummary, as_json: bool) -> str {
+    if !as_json {
+        return "gate ${selected}: ${if sum.passed { "PASS" } else { "FAIL" }} (errors=${sum.audit.errors}, warnings=${sum.audit.warnings}, lighthouse=${sum.lighthouse.composite}, slop_peak=${sum.slop.peak_score})\n"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "site_id", selected, false)
+    out.push_str(",\"passed\":${if sum.passed { "true" } else { "false" }}")
+    pulpcms.media.push_json_u64(mut out, "errors", sum.audit.errors, true)
+    pulpcms.media.push_json_u64(mut out, "warnings", sum.audit.warnings, true)
+    pulpcms.media.push_json_u64(mut out, "lighthouse", sum.lighthouse.composite, true)
+    pulpcms.media.push_json_u64(mut out, "slop_avg", sum.slop.avg_score, true)
+    pulpcms.media.push_json_u64(mut out, "slop_peak", sum.slop.peak_score, true)
+    out.push_str("}\n")
+    try { out.to_str()? } catch { _ => "{\"passed\":false}\n" }
+}
+
+priv fn dispatch_gate(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = match parse_gate_args(repo, args) {
+        .Ok(o) => o,
+        .Err(msg) => { std.sys.Stdio.eprintln("pulpcms gate: ${msg}"); return 2 }
+    }
+    if !pulpcms.runner.is_safe_repo_path(opts.cfg_path) {
+        std.sys.Stdio.eprintln("pulpcms gate: unsafe config path '${opts.cfg_path}'")
+        return 2
+    }
+    let raw = try { std.sys.Fs.read_text(opts.cfg_path)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("pulpcms gate: failed to read '${opts.cfg_path}'"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("pulpcms gate: invalid UTF-8 in '${opts.cfg_path}'"); return 1 }
+    }
+    let (core_toml, _) = try { pulpcms.build.extract_hygiene_config(raw)? } catch {
+        e => { std.sys.Stdio.eprintln("pulpcms gate: ${e}"); return 1 }
+    }
+    let manifest = try { pulpcms.config.parse_manifest(core_toml)? } catch {
+        e => { std.sys.Stdio.eprintln("pulpcms gate: ${e}"); return 1 }
+    }
+    let selected = if opts.site_id.is_empty() { manifest.sites[0].id.clone() } else { opts.site_id }
+    let target_dir = opts.out_override
+    if target_dir.is_empty() {
+        for site in manifest.sites {
+            if site.id == selected { target_dir = join_repo_path(repo, site.output_dir) }
+        }
+    }
+    if target_dir.is_empty() {
+        std.sys.Stdio.eprintln("pulpcms gate: unknown site '${selected}'")
+        return 1
+    }
+    if !pulpcms.runner.is_safe_repo_path(target_dir) {
+        std.sys.Stdio.eprintln("pulpcms gate: unsafe output path '${target_dir}'")
+        return 2
+    }
+    let sum = pulpcms.gate.evaluate_site_gates(
+        target_dir, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, opts.require_aaa,
+    )
+    let line = format_gate_line(selected, sum, opts.as_json)
+    let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+    if sum.passed { 0 } else { 1 }
+}
+
+priv fn dispatch_run(repo: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let forwarded = Vec.new<str>()
+    if repo != "." && !has_flag(args, "--repo", "") {
+        forwarded.push("--repo")
+        forwarded.push(repo.clone())
+    }
+    for a in args { forwarded.push(a.clone()) }
+    pulpcms.runner.run_single_shot_command(forwarded)
+}
+
+priv fn guard_target_for_config(repo: str, args: [str]) -> str {
+    match find_flag_value(args, "--config", "-c") {
+        .Some(cfg) => parent_dir_of(cfg),
+        .None => repo.clone(),
+    }
+}
+
+/// PulpCMS CLI entry point wiring global `--repo` and all subcommands.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() > 0 {
-            let first = args[0]
-            if first == "--version" || first == "-V" || first == "version" {
-                let _ = try { std.sys.Stdio.write_out("${version()}\n")? } catch { _ => () }
-                return 0
-            }
-            if first == "--help" || first == "-h" || first == "help" {
-                let _ = try { std.sys.Stdio.write_out(usage())? } catch { _ => () }
-                return 0
-            }
-            std.sys.Stdio.eprintln("pulpcms: unknown argument '${first}'")
-            return 2
+        if args.is_empty() {
+            let _ = try { std.sys.Stdio.write_out(usage())? } catch { _ => () }
+            return 0
         }
-        let _ = try { std.sys.Stdio.write_out(usage())? } catch { _ => () }
-        0
+        let cli = match parse_global_args(args) {
+            .Ok(c) => c,
+            .Err(msg) => { std.sys.Stdio.eprintln("pulpcms: ${msg}"); return 2 }
+        }
+        if cli.show_version {
+            let _ = try { std.sys.Stdio.write_out("${version()}\n")? } catch { _ => () }
+            return 0
+        }
+        if cli.show_help || cli.verb.is_empty() {
+            let _ = try { std.sys.Stdio.write_out(usage())? } catch { _ => () }
+            return 0
+        }
+        match cli.verb {
+            "init" => dispatch_init(cli.repo, cli.rest),
+            "build" => {
+                if !refuse_engine_repo(guard_target_for_config(cli.repo, cli.rest)) { return 1 }
+                pulpcms.build.run_build_command(with_default_config(cli.repo, cli.rest))
+            }
+            "serve" => {
+                if !refuse_engine_repo(guard_target_for_config(cli.repo, cli.rest)) { return 1 }
+                pulpcms.webui.run_serve_command(with_default_config(cli.repo, cli.rest))
+            }
+            "mcp" => pulpcms.mcp.run_mcp_command(cli.rest),
+            "media" => dispatch_media(cli.repo, cli.rest),
+            "release" => dispatch_release(cli.repo, cli.rest),
+            "gate" => dispatch_gate(cli.repo, cli.rest),
+            "run" => dispatch_run(cli.repo, cli.rest),
+            _ => {
+                std.sys.Stdio.eprintln("pulpcms: unknown command '${cli.verb}'\n${usage()}")
+                2
+            }
+        }
     }
 }

@@ -1,0 +1,403 @@
+namespace pulpcms.runner
+
+/// Default relative directory where single-shot run reports are persisted inside a content repository.
+pub const RUN_STATE_DIR: str = ".pulpcms/runs"
+
+/// Default RFC 3339 UTC timestamp used for deterministic quality-gate checks when `--now` is omitted.
+pub const DEFAULT_NOW_ISO: str = "2026-12-30T00:00:00Z"
+
+/// Default minimum rubric score required for a specialist single-shot run to pass.
+pub const DEFAULT_PASS_THRESHOLD: u64 = 70
+
+/// Configuration parsed from `pulpcms run --specialist <role>` CLI flags.
+@derive(Eq, Show)
+pub struct RunOptions {
+    specialist: str = "",
+    repo: str = ".",
+    config_path: str = "pulp.toml",
+    site_id: str = "",
+    target_path: str = "",
+    threshold: u64 = DEFAULT_PASS_THRESHOLD,
+    now_iso: str = DEFAULT_NOW_ISO,
+    out_path: str = "",
+    dry_run: bool = false,
+    as_json: bool = false,
+}
+
+/// Deterministic summary emitted by a single-shot specialist run.
+@derive(Eq, Show)
+pub struct RunReport {
+    specialist: str,
+    repo: str,
+    site_id: str,
+    target_path: str,
+    verdict: pulpcms.specialists.RubricVerdict,
+    gates_ran: bool,
+    gates_passed: bool,
+    slop_peak: u64,
+    report_path: str,
+    passed: bool,
+}
+
+/// Structured fail-closed errors returned during single-shot runner parsing, guarding, or execution.
+@derive(Eq, Show)
+pub enum RunnerError {
+    InvalidArg { message: str },
+    UnknownSpecialist { role: str },
+    UnsafePath { path: str },
+    SymlinkRefused { path: str },
+    InsideEngineRepo { marker_path: str },
+    ManifestError { message: str },
+    SiteNotFound { site_id: str },
+    NotFound { path: str },
+    IoError { path: str, message: str },
+}
+
+priv struct ParseState {
+    opts: RunOptions,
+    has_role: bool,
+}
+
+/// Returns the CLI usage text for `pulpcms run`.
+pub fn run_usage() -> str {
+    "usage: pulpcms run --specialist <role> [--repo <path>] [--config <path>] [--site <id>] [--target <path>] [--threshold <0-100>] [--now <iso>] [--out <path>] [--dry-run] [--json]\n"
+}
+
+/// Returns true when `path` is non-empty, accepts an optional leading `/`, and is free of NUL, backslashes, and `..`.
+pub fn is_safe_repo_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    if path == "/" { return true }
+    let check_path = if path.starts_with("/") {
+        try { std.text.from_utf8_slice(path[1..path.len()])? } catch { _ => return false }
+    } else {
+        path.clone()
+    }
+    pulpcms.content.is_safe_rel_path(check_path)
+}
+
+priv fn validate_repo_path(path: str) fails { RunnerError } {
+    if !is_safe_repo_path(path) {
+        fail .UnsafePath { path: path.clone() }
+    }
+}
+
+priv fn validate_rel_path(path: str) fails { RunnerError } {
+    if !pulpcms.content.is_safe_rel_path(path) {
+        fail .UnsafePath { path: path.clone() }
+    }
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    if child.is_empty() { return base.clone() }
+    pulpcms.media.join_media_path(base, child)
+}
+
+priv fn parse_threshold(raw: str) -> u64 fails { RunnerError } {
+    let trimmed = std.text.trim(raw)
+    let val = try { std.num.parse_u64(trimmed)? } catch {
+        _ => fail .InvalidArg { message: "invalid --threshold value '${raw}' (expected integer 0..100)" }
+    }
+    if val > 100 {
+        fail .InvalidArg { message: "--threshold must be between 0 and 100, got ${val}" }
+    }
+    val
+}
+
+priv fn is_value_flag(flag: str) -> bool {
+    match flag {
+        "--specialist" | "--repo" | "--config" | "-c" | "--site" | "-s" | "--target" | "--threshold" | "--now" | "--out" => true,
+        _ => false,
+    }
+}
+
+priv fn apply_value_flag(state: ParseState, flag: str, val: str) -> ParseState fails { RunnerError } {
+    let opts = state.opts.clone()
+    let has_role = state.has_role
+    match flag {
+        "--specialist" => {
+            if has_role {
+                fail .InvalidArg { message: "duplicate '--specialist' flag" }
+            }
+            if std.text.trim(val).is_empty() {
+                fail .InvalidArg { message: "empty value for '--specialist'" }
+            }
+            opts.specialist = val.clone()
+            has_role = true
+        }
+        "--repo" => opts.repo = val.clone(),
+        "--config" | "-c" => opts.config_path = val.clone(),
+        "--site" | "-s" => opts.site_id = val.clone(),
+        "--target" => opts.target_path = val.clone(),
+        "--threshold" => opts.threshold = parse_threshold(val)?,
+        "--now" => opts.now_iso = val.clone(),
+        "--out" => opts.out_path = val.clone(),
+        _ => fail .InvalidArg { message: "unknown flag '${flag}'" },
+    }
+    ParseState { opts, has_role }
+}
+
+/// Splits a `--flag=value` argument into `(flag, value)` on the first `=`.
+pub fn split_eq_flag(arg: str) -> Option<(str, str)> {
+    let eq = std.text.find_byte_in(arg, 0, arg.len(), 61)
+    if eq >= arg.len() { return .None }
+    let key = try { std.text.from_utf8_slice(arg[0..eq])? } catch { _ => return .None }
+    let val = try { std.text.from_utf8_slice(arg[eq + 1..arg.len()])? } catch { _ => return .None }
+    .Some((key, val))
+}
+
+priv fn validate_options(opts: RunOptions) fails { RunnerError } {
+    if opts.specialist.is_empty() {
+        fail .InvalidArg { message: "missing required '--specialist <role>' flag" }
+    }
+    if pulpcms.specialists.parse_specialist_id(opts.specialist) is .None {
+        fail .UnknownSpecialist { role: opts.specialist.clone() }
+    }
+    validate_repo_path(opts.repo)?
+    validate_rel_path(opts.config_path)?
+    if !opts.target_path.is_empty() { validate_rel_path(opts.target_path)? }
+    if !opts.out_path.is_empty() { validate_rel_path(opts.out_path)? }
+    if opts.threshold > 100 {
+        fail .InvalidArg { message: "--threshold must be between 0 and 100, got ${opts.threshold}" }
+    }
+}
+
+/// Parses CLI arguments for `pulpcms run --specialist <role> [...]`.
+pub fn parse_run_args(args: [str]) -> RunOptions fails { RunnerError } {
+    let state = ParseState { opts: RunOptions {}, has_role: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--dry-run" {
+            state.opts.dry_run = true
+            i = i + 1
+        } else if arg == "--json" {
+            state.opts.as_json = true
+            i = i + 1
+        } else if arg.starts_with("--") && arg.contains("=") {
+            let .Some((flag, val)) = split_eq_flag(arg) else {
+                fail .InvalidArg { message: "malformed flag '${arg}'" }
+            }
+            state = apply_value_flag(state, flag, val)?
+            i = i + 1
+        } else if arg.starts_with("-") {
+            if !is_value_flag(arg) {
+                fail .InvalidArg { message: "unknown flag '${arg}'" }
+            }
+            if i + 1 >= args.len() {
+                fail .InvalidArg { message: "missing value for '${arg}'" }
+            }
+            state = apply_value_flag(state, arg, args[i + 1])?
+            i = i + 2
+        } else {
+            fail .InvalidArg { message: "unexpected positional argument '${arg}'" }
+        }
+    }
+    validate_options(state.opts)?
+    state.opts
+}
+
+priv fn check_no_symlink(path: str) -> bool needs { std.sys.Fs } fails { RunnerError } {
+    let kind_opt: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => .None
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "failed to inspect path" }
+    }
+    match kind_opt {
+        .None => false,
+        .Some(std.sys.FileKind.Symlink) => fail .SymlinkRefused { path: path.clone() },
+        .Some(_) => true,
+    }
+}
+
+priv fn check_chain(root: str, rel_path: str) -> bool needs { std.sys.Fs } fails { RunnerError } {
+    let is_abs = root.starts_with("/")
+    let full = if rel_path.is_empty() { root.clone() } else { join_path(root, rel_path) }
+    let start: u64 = if is_abs { 1 } else { 0 }
+    let seg_start = start
+    while seg_start < full.len() {
+        let seg_end = std.text.find_byte_in(full, seg_start, full.len(), 47)
+        let prefix = try { std.text.from_utf8_slice(full[0..seg_end])? } catch {
+            _ => fail .UnsafePath { path: full.clone() }
+        }
+        if !prefix.is_empty() && prefix != "." {
+            if !check_no_symlink(prefix)? { return false }
+        }
+        if seg_end == full.len() { return true }
+        seg_start = seg_end + 1
+    }
+    check_no_symlink(full)?
+}
+
+priv fn read_safe_repo_text(repo: str, rel_path: str) -> str needs { std.sys.Fs } fails { RunnerError } {
+    validate_rel_path(rel_path)?
+    let full = join_path(repo, rel_path)
+    if !check_chain(repo, rel_path)? { fail .NotFound { path: full } }
+    try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound { path: full }
+        std.sys.IoError { .. } => fail .IoError { path: full, message: "failed to read file" }
+        std.Malformed { .. } => fail .IoError { path: full, message: "invalid UTF-8" }
+    }
+}
+
+priv fn write_safe_repo_text(repo: str, rel_path: str, content: str) -> str needs { std.sys.Fs } fails { RunnerError } {
+    validate_rel_path(rel_path)?
+    let full = join_path(repo, rel_path)
+    let _ = check_chain(repo, rel_path)?
+    let parent = pulpcms.telemetry.parent_dir(full)
+    if !parent.is_empty() && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail .IoError { path: parent, message: "failed to create report directory" }
+        }
+    }
+    try { std.sys.write_text(full, content)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: full, message: "failed to write run report" }
+    }
+    full
+}
+
+priv fn guard_repo(repo: str) needs { std.sys.Fs } fails { RunnerError } {
+    try { pulpcms.scaffold.guard_not_engine_repo(repo)? } catch {
+        pulpcms.scaffold.InitError.InsideEngineRepo { marker_path } => fail .InsideEngineRepo { marker_path },
+        pulpcms.scaffold.InitError.UnsafePath { path } => fail .UnsafePath { path },
+        pulpcms.scaffold.InitError.SymlinkRefused { path } => fail .SymlinkRefused { path },
+        e => fail .IoError { path: repo.clone(), message: "${e}" },
+    }
+}
+
+priv fn select_site(manifest: pulpcms.config.Manifest, site_id: str) -> pulpcms.config.SiteConfig fails { RunnerError } {
+    if site_id.is_empty() {
+        if manifest.sites.is_empty() { fail .ManifestError { message: "manifest defines no sites" } }
+        return manifest.sites[0].clone()
+    }
+    for site in manifest.sites {
+        if site.id == site_id { return site.clone() }
+    }
+    fail .SiteNotFound { site_id: site_id.clone() }
+}
+
+priv fn resolve_target_rel(repo: str, site: pulpcms.config.SiteConfig, explicit: str) -> str needs { std.sys.Fs } fails { RunnerError } {
+    if !explicit.is_empty() {
+        validate_rel_path(explicit)?
+        return explicit.clone()
+    }
+    let built_rel = join_path(site.output_dir, "index.html")
+    if pulpcms.content.is_safe_rel_path(built_rel) && check_chain(repo, built_rel)? {
+        return built_rel
+    }
+    let src_rel = join_path(site.content_dir, "index.md")
+    validate_rel_path(src_rel)?
+    src_rel
+}
+
+/// Serialises a `RunReport` as deterministic JSON.
+pub fn report_to_json(report: RunReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.media.push_json_field(mut out, "specialist", report.specialist, false)
+    pulpcms.media.push_json_field(mut out, "repo", report.repo, true)
+    pulpcms.media.push_json_field(mut out, "site_id", report.site_id, true)
+    pulpcms.media.push_json_field(mut out, "target_path", report.target_path, true)
+    out.push_str(", \"passed\": ${if report.passed { "true" } else { "false" }}")
+    out.push_str(", \"gates_ran\": ${if report.gates_ran { "true" } else { "false" }}")
+    out.push_str(", \"gates_passed\": ${if report.gates_passed { "true" } else { "false" }}")
+    pulpcms.media.push_json_u64(mut out, "slop_peak", report.slop_peak, true)
+    pulpcms.media.push_json_field(mut out, "report_path", report.report_path, true)
+    out.push_str(", \"verdict\": ${pulpcms.specialists.verdict_to_json(report.verdict)}}")
+    try { out.to_str()? } catch { _ => "{\"passed\":false}" }
+}
+
+/// Formats a concise human-readable summary line for a `RunReport`.
+pub fn report_to_summary(report: RunReport) -> str {
+    let status = if report.passed { "PASS" } else { "FAIL" }
+    let gates = if !report.gates_ran { "skipped" } else if report.gates_passed { "pass" } else { "fail" }
+    let saved = if report.report_path.is_empty() { "dry-run" } else { report.report_path.clone() }
+    "run ${report.specialist} [${report.site_id}] ${status}: score=${report.verdict.total_score}/100 (threshold ${report.verdict.pass_threshold}) gates=${gates} slop_peak=${report.slop_peak} report=${saved}\n"
+}
+
+/// Executes a single-shot specialist run against `opts.repo`, refusing the engine repository itself.
+pub fn execute_single_shot(opts: RunOptions) -> RunReport needs { std.sys.Fs } fails { RunnerError } {
+    validate_options(opts)?
+    let .Some(spec_id) = pulpcms.specialists.parse_specialist_id(opts.specialist) else {
+        fail .UnknownSpecialist { role: opts.specialist.clone() }
+    }
+    let slug = pulpcms.specialists.specialist_slug(spec_id)
+    guard_repo(opts.repo)?
+
+    let raw_toml = read_safe_repo_text(opts.repo, opts.config_path)?
+    let (core_toml, _hygiene) = try { pulpcms.build.extract_hygiene_config(raw_toml)? } catch {
+        e => fail .ManifestError { message: "${e}" }
+    }
+    let manifest = try { pulpcms.config.parse_manifest(core_toml)? } catch {
+        e => fail .ManifestError { message: "${e}" }
+    }
+    let site = select_site(manifest, opts.site_id)?
+    let target_rel = resolve_target_rel(opts.repo, site, opts.target_path)?
+    let target_text = read_safe_repo_text(opts.repo, target_rel)?
+    let verdict = pulpcms.specialists.score_pack(spec_id, target_text, opts.threshold)
+
+    let gates_ran = false
+    let gates_passed = true
+    let slop_peak: u64 = pulpcms.gate.analyse_slop(target_text, manifest.gates.slop_max).peak_score
+    if pulpcms.content.is_safe_rel_path(site.output_dir) && check_chain(opts.repo, site.output_dir)? {
+        let full_out = join_path(opts.repo, site.output_dir)
+        let summary = pulpcms.gate.evaluate_site_gates(
+            full_out, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, false,
+        )
+        gates_ran = true
+        gates_passed = summary.passed
+        slop_peak = summary.slop.peak_score
+    }
+
+    let passed = verdict.passed && (!gates_ran || gates_passed)
+    let report = RunReport {
+        specialist: slug.clone(),
+        repo: opts.repo.clone(),
+        site_id: site.id.clone(),
+        target_path: target_rel,
+        verdict,
+        gates_ran,
+        gates_passed,
+        slop_peak,
+        report_path: "",
+        passed,
+    }
+    if !opts.dry_run {
+        let out_rel = if opts.out_path.is_empty() { "${RUN_STATE_DIR}/${slug}.json" } else { opts.out_path.clone() }
+        let saved = write_safe_repo_text(opts.repo, out_rel, report_to_json(report))?
+        report.report_path = saved
+    }
+    report
+}
+
+/// Runs the `pulpcms run` CLI workflow hermetically, returning `(exit_code, stdout, stderr)`.
+pub fn run_single_shot_cli(args: [str]) -> (u8, str, str) needs { std.sys.Fs } {
+    if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+        return (0, run_usage(), "")
+    }
+    let opts = try { parse_run_args(args)? } catch {
+        e => return (2, "", "pulpcms run: ${e}\n${run_usage()}")
+    }
+    let report = try { execute_single_shot(opts)? } catch {
+        e => return (1, "", "pulpcms run: ${e}")
+    }
+    let body = if opts.as_json { "${report_to_json(report)}\n" } else { report_to_summary(report) }
+    (if report.passed { 0 } else { 1 }, body, "")
+}
+
+/// CLI handler for `pulpcms run --specialist <role> [...]`.
+pub fn run_single_shot_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (code, stdout, stderr) = run_single_shot_cli(args)
+    match code {
+        0 => {
+            let _ = try { std.sys.Stdio.write_out(stdout)? } catch { _ => () }
+            0
+        }
+        _ => {
+            if !stderr.is_empty() { std.sys.Stdio.eprintln(stderr) }
+            if !stdout.is_empty() {
+                let _ = try { std.sys.Stdio.write_out(stdout)? } catch { _ => () }
+            }
+            code
+        }
+    }
+}
