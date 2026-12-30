@@ -1,0 +1,218 @@
+namespace pulpcms.content
+
+/// Byte-offset spans for a single parsed Markdown link inside a CTA paragraph.
+pub struct CtaSpan {
+    label_lo: u64,
+    label_hi: u64,
+    dest_lo: u64,
+    dest_hi: u64,
+    title_lo: u64,
+    title_hi: u64,
+}
+
+pub fn is_ascii_ws(b: u8) -> bool { b == 32 || b == 9 }
+
+pub fn to_lower_ascii(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+priv fn is_valid_anchor_id(raw: [u8]) -> bool {
+    if raw.len() == 0 { return false }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if !is_ascii_alnum(b) && b != 95 && b != 45 { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn slice_to_str(raw: [u8]) -> str {
+    try { std.text.from_utf8_slice(raw)? } catch { _ => "" }
+}
+
+pub fn trim_ascii(raw: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi: u64 = raw.len()
+    while lo < hi && is_ascii_ws(raw[lo]) { lo = lo + 1 }
+    while hi > lo && is_ascii_ws(raw[hi - 1]) { hi = hi - 1 }
+    raw[lo..hi]
+}
+
+pub fn find_byte(raw: [u8], needle: u8, start: u64) -> u64 {
+    for i in start..raw.len() { if raw[i] == needle { return i } }
+    raw.len()
+}
+
+/// Parses a `(dest)` or `(dest "title")` segment starting at `start`, returning byte-offset spans.
+pub fn parse_link_dest_spans(raw: [u8], start: u64) -> (bool, u64, u64, u64, u64, u64) {
+    if start >= raw.len() || raw[start] != 40 { return (false, 0, 0, 0, 0, start) }
+    let i = start + 1
+    while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
+    let dest_lo = i
+    while i < raw.len() && raw[i] != 41 && !is_ascii_ws(raw[i]) { i = i + 1 }
+    let dest_hi = i
+    while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
+    let title_lo: u64 = 0
+    let title_hi: u64 = 0
+    if i < raw.len() && raw[i] == 34 {
+        title_lo = i + 1
+        let t_end = find_byte(raw, 34, title_lo)
+        if t_end >= raw.len() { return (false, 0, 0, 0, 0, start) }
+        title_hi = t_end
+        i = t_end + 1
+        while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
+    }
+    if i >= raw.len() || raw[i] != 41 || dest_hi == dest_lo {
+        return (false, 0, 0, 0, 0, start)
+    }
+    (true, dest_lo, dest_hi, title_lo, title_hi, i + 1)
+}
+
+/// Extracts and strips a trailing `{#custom-id}` anchor override matching `[a-z0-9_-]+`.
+priv fn split_heading_anchor(body: [u8]) -> ([u8], str) {
+    let trimmed = trim_ascii(body)
+    if trimmed.len() < 4 || trimmed[trimmed.len() - 1] != 125 { return (trimmed, "") }
+    let open = trimmed.len() - 1
+    let found = false
+    while open > 0 {
+        open = open - 1
+        let b = trimmed[open]
+        if b == 123 { found = true; break }
+        if b == 125 || b == 10 { return (trimmed, "") }
+    }
+    if !found || open == 0 || !is_ascii_ws(trimmed[open - 1]) { return (trimmed, "") }
+    if open + 2 >= trimmed.len() - 1 || trimmed[open + 1] != 35 { return (trimmed, "") }
+    let id_bytes = trimmed[open + 2..trimmed.len() - 1]
+    if !is_valid_anchor_id(id_bytes) { return (trimmed, "") }
+    (trim_ascii(trimmed[0..open]), slice_to_str(id_bytes))
+}
+
+priv fn push_slug_byte(mut out: std.bytes.Bytes, b: u8, pending_dash: bool) -> bool {
+    let low = to_lower_ascii(b)
+    if is_ascii_alnum(low) {
+        if pending_dash && out.len() > 0 { out.push_byte(45) }
+        out.push_byte(low)
+        return false
+    }
+    true
+}
+
+priv fn push_slug_slice(mut out: std.bytes.Bytes, raw: [u8], pending_dash: bool) -> bool {
+    let dash = pending_dash
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 92 && i + 1 < raw.len() {
+            dash = push_slug_byte(mut out, raw[i + 1], dash)
+            i = i + 2
+        } else if b == 91 {
+            let close = find_byte(raw, 93, i + 1)
+            let (ok, _, _, _, _, after) = parse_link_dest_spans(raw, close + 1)
+            if close < raw.len() && ok {
+                dash = push_slug_slice(mut out, raw[i + 1..close], dash)
+                i = after
+            } else {
+                dash = push_slug_byte(mut out, b, dash)
+                i = i + 1
+            }
+        } else {
+            dash = push_slug_byte(mut out, b, dash)
+            i = i + 1
+        }
+    }
+    dash
+}
+
+/// Converts heading text to a deterministic lowercase ASCII slug, falling back to `section`.
+priv fn slugify_heading(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = push_slug_slice(mut out, raw, false)
+    if out.len() == 0 { return "section" }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "section" }
+}
+
+priv fn has_heading_id(seen_ids: [str], candidate: str) -> bool {
+    for i in 0..seen_ids.len() {
+        if seen_ids[i] == candidate { return true }
+    }
+    false
+}
+
+priv fn dedupe_heading_id(base: str, mut seen_ids: Vec<str>) -> str {
+    if !has_heading_id(seen_ids, base) {
+        seen_ids.push(base.clone())
+        return base.clone()
+    }
+    let n: u64 = 2
+    while true {
+        let candidate = "${base}-${n}"
+        if !has_heading_id(seen_ids, candidate) {
+            seen_ids.push(candidate.clone())
+            return candidate
+        }
+        n = n + 1
+    }
+    base.clone()
+}
+
+/// Resolves a heading's cleaned body and unique `id` attribute (empty for plain `h1` headings).
+pub fn assign_heading_id(level: u64, body: [u8], mut seen_ids: Vec<str>) -> ([u8], str) {
+    let (clean_body, custom_id) = split_heading_anchor(body)
+    if custom_id.len() > 0 {
+        return (clean_body, dedupe_heading_id(custom_id, mut seen_ids))
+    }
+    if level >= 2 && level <= 6 {
+        let slug = slugify_heading(clean_body)
+        return (clean_body, dedupe_heading_id(slug, mut seen_ids))
+    }
+    (clean_body, "")
+}
+
+/// Parses a paragraph containing solely 1-4 Markdown links separated by ASCII whitespace.
+priv fn parse_cta_links(raw: [u8]) -> Vec<CtaSpan> {
+    let spans = Vec.new<CtaSpan>()
+    let i: u64 = 0
+    while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
+    while i < raw.len() {
+        if raw[i] != 91 { return Vec.new<CtaSpan>() }
+        let label_lo = i + 1
+        let label_hi = find_byte(raw, 93, label_lo)
+        if label_hi >= raw.len() { return Vec.new<CtaSpan>() }
+        let (ok, dest_lo, dest_hi, title_lo, title_hi, after) = parse_link_dest_spans(raw, label_hi + 1)
+        if !ok { return Vec.new<CtaSpan>() }
+        spans.push(CtaSpan { label_lo, label_hi, dest_lo, dest_hi, title_lo, title_hi })
+        if spans.len() > 4 { return Vec.new<CtaSpan>() }
+        i = after
+        while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
+    }
+    spans
+}
+
+pub fn try_render_cta_paragraph(raw: [u8], mut out: std.bytes.Bytes, mut refs: Vec<ContentRef>) -> bool {
+    let spans = parse_cta_links(raw)
+    if spans.len() == 0 { return false }
+    out.push_str("<div class=\"pulp-cta-row\">\n")
+    let idx: u64 = 0
+    while idx < spans.len() {
+        let sp = spans[idx]
+        let dest = raw[sp.dest_lo..sp.dest_hi]
+        let title = raw[sp.title_lo..sp.title_hi]
+        let label = raw[sp.label_lo..sp.label_hi]
+        let safe_dest = if is_safe_href(dest) { dest } else { raw[0..0] }
+        let cls = if idx == 0 { "pulp-btn pulp-btn-primary" } else { "pulp-btn pulp-btn-secondary" }
+        refs.push(ContentRef { kind: .Link, target: slice_to_str(dest) })
+        out.push_str("<a class=\"${cls}\" href=\"")
+        escape_html_into(mut out, safe_dest)
+        out.push_str("\"")
+        write_optional_title(mut out, title)
+        out.push_str(">")
+        render_inline(label, mut out, mut refs)
+        out.push_str("</a>\n")
+        idx = idx + 1
+    }
+    out.push_str("</div>\n")
+    true
+}

@@ -18,11 +18,7 @@ pub struct RenderedMarkdown {
     refs: Vec<ContentRef>,
 }
 
-priv fn is_ascii_ws(b: u8) -> bool { b == 32 || b == 9 }
-
-priv fn to_lower_ascii(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
-
-priv fn escape_html_into(mut out: std.bytes.Bytes, raw: [u8]) {
+pub fn escape_html_into(mut out: std.bytes.Bytes, raw: [u8]) {
     let i: u64 = 0
     while i < raw.len() {
         let b = raw[i]
@@ -54,30 +50,13 @@ priv fn starts_with_ci(raw: [u8], prefix: str) -> bool {
 }
 
 /// Rejects dangerous URI schemes (`javascript:`, `vbscript:`, `data:`, `file:`) and control bytes.
-priv fn is_safe_href(raw: [u8]) -> bool {
+pub fn is_safe_href(raw: [u8]) -> bool {
     for i in 0..raw.len() { if raw[i] < 32 { return false } }
     let lo: u64 = 0
     while lo < raw.len() && is_ascii_ws(raw[lo]) { lo = lo + 1 }
     let t = raw[lo..raw.len()]
     !starts_with_ci(t, "javascript:") && !starts_with_ci(t, "vbscript:")
         && !starts_with_ci(t, "data:") && !starts_with_ci(t, "file:")
-}
-
-priv fn slice_to_str(raw: [u8]) -> str {
-    try { std.text.from_utf8_slice(raw)? } catch { _ => "" }
-}
-
-priv fn trim_ascii(raw: [u8]) -> [u8] {
-    let lo: u64 = 0
-    let hi: u64 = raw.len()
-    while lo < hi && is_ascii_ws(raw[lo]) { lo = lo + 1 }
-    while hi > lo && is_ascii_ws(raw[hi - 1]) { hi = hi - 1 }
-    raw[lo..hi]
-}
-
-priv fn find_byte(raw: [u8], needle: u8, start: u64) -> u64 {
-    for i in start..raw.len() { if raw[i] == needle { return i } }
-    raw.len()
 }
 
 priv fn count_run(raw: [u8], start: u64, ch: u8) -> u64 {
@@ -103,29 +82,12 @@ priv fn find_matching_delim(raw: [u8], start: u64, ch: u8, count: u64) -> u64 {
 }
 
 priv fn parse_link_dest(raw: [u8], start: u64) -> (bool, [u8], [u8], u64) {
-    if start >= raw.len() || raw[start] != 40 { return (false, raw[0..0], raw[0..0], start) }
-    let i = start + 1
-    while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
-    let dest_start = i
-    while i < raw.len() && raw[i] != 41 && !is_ascii_ws(raw[i]) { i = i + 1 }
-    let dest = raw[dest_start..i]
-    while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
-    let title = raw[0..0]
-    if i < raw.len() && raw[i] == 34 {
-        let t_start = i + 1
-        let t_end = find_byte(raw, 34, t_start)
-        if t_end >= raw.len() { return (false, raw[0..0], raw[0..0], start) }
-        title = raw[t_start..t_end]
-        i = t_end + 1
-        while i < raw.len() && is_ascii_ws(raw[i]) { i = i + 1 }
-    }
-    if i >= raw.len() || raw[i] != 41 || dest.len() == 0 {
-        return (false, raw[0..0], raw[0..0], start)
-    }
-    (true, dest, title, i + 1)
+    let (ok, dest_lo, dest_hi, title_lo, title_hi, after) = parse_link_dest_spans(raw, start)
+    if !ok { return (false, raw[0..0], raw[0..0], start) }
+    (true, raw[dest_lo..dest_hi], raw[title_lo..title_hi], after)
 }
 
-priv fn write_optional_title(mut out: std.bytes.Bytes, title: [u8]) {
+pub fn write_optional_title(mut out: std.bytes.Bytes, title: [u8]) {
     if title.len() > 0 {
         out.push_str(" title=\"")
         escape_html_into(mut out, title)
@@ -239,7 +201,7 @@ priv fn step_inline(raw: [u8], i: u64, mut out: std.bytes.Bytes, mut refs: Vec<C
     i + 1
 }
 
-priv fn render_inline(raw: [u8], mut out: std.bytes.Bytes, mut refs: Vec<ContentRef>) {
+pub fn render_inline(raw: [u8], mut out: std.bytes.Bytes, mut refs: Vec<ContentRef>) {
     let i: u64 = 0
     while i < raw.len() { i = step_inline(raw, i, mut out, mut refs) }
 }
@@ -349,7 +311,13 @@ priv fn render_fenced_code(lines: [str], idx: u64, mut out: std.bytes.Bytes) -> 
     i
 }
 
-priv fn render_blockquote(lines: [str], idx: u64, mut out: std.bytes.Bytes, mut refs: Vec<ContentRef>) -> u64 {
+priv fn render_blockquote(
+    lines: [str],
+    idx: u64,
+    mut out: std.bytes.Bytes,
+    mut refs: Vec<ContentRef>,
+    mut seen_ids: Vec<str>,
+) -> u64 {
     let inner = Vec.new<str>()
     let i = idx
     while i < lines.len() {
@@ -360,7 +328,7 @@ priv fn render_blockquote(lines: [str], idx: u64, mut out: std.bytes.Bytes, mut 
         i = i + 1
     }
     out.push_str("<blockquote>\n")
-    render_blocks(inner, mut out, mut refs)
+    render_blocks(inner, mut out, mut refs, mut seen_ids)
     out.push_str("</blockquote>\n")
     i
 }
@@ -391,13 +359,40 @@ priv fn render_paragraph(lines: [str], idx: u64, mut out: std.bytes.Bytes, mut r
         buf.push_bytes(trim_ascii(cur))
         i = i + 1
     }
-    out.push_str("<p>")
-    render_inline(buf.view_of(), mut out, mut refs)
-    out.push_str("</p>\n")
+    let body = buf.view_of()
+    if !try_render_cta_paragraph(body, mut out, mut refs) {
+        out.push_str("<p>")
+        render_inline(body, mut out, mut refs)
+        out.push_str("</p>\n")
+    }
     i
 }
 
-priv fn render_blocks(lines: [str], mut out: std.bytes.Bytes, mut refs: Vec<ContentRef>) {
+priv fn render_heading(
+    level: u64,
+    body: [u8],
+    mut out: std.bytes.Bytes,
+    mut refs: Vec<ContentRef>,
+    mut seen_ids: Vec<str>,
+) {
+    let (clean_body, h_id) = assign_heading_id(level, body, mut seen_ids)
+    out.push_str("<h${level}")
+    if h_id.len() > 0 {
+        out.push_str(" id=\"")
+        escape_html_into(mut out, h_id)
+        out.push_str("\"")
+    }
+    out.push_str(">")
+    render_inline(clean_body, mut out, mut refs)
+    out.push_str("</h${level}>\n")
+}
+
+priv fn render_blocks(
+    lines: [str],
+    mut out: std.bytes.Bytes,
+    mut refs: Vec<ContentRef>,
+    mut seen_ids: Vec<str>,
+) {
     let i: u64 = 0
     while i < lines.len() {
         let line: [u8] = lines[i]
@@ -408,9 +403,7 @@ priv fn render_blocks(lines: [str], mut out: std.bytes.Bytes, mut refs: Vec<Cont
             let (f_ch, _, _) = fence_open(line)
             let (l_kind, _) = list_item_start(line)
             if h_lvl > 0 {
-                out.push_str("<h${h_lvl}>")
-                render_inline(h_body, mut out, mut refs)
-                out.push_str("</h${h_lvl}>\n")
+                render_heading(h_lvl, h_body, mut out, mut refs, mut seen_ids)
                 i = i + 1
             } else if is_thematic_break(line) {
                 out.push_str("<hr />\n")
@@ -418,7 +411,7 @@ priv fn render_blocks(lines: [str], mut out: std.bytes.Bytes, mut refs: Vec<Cont
             } else if f_ch != 0 {
                 i = render_fenced_code(lines, i, mut out)
             } else if line[0] == 62 {
-                i = render_blockquote(lines, i, mut out, mut refs)
+                i = render_blockquote(lines, i, mut out, mut refs, mut seen_ids)
             } else if l_kind != 0 {
                 i = render_list(lines, i, l_kind, mut out, mut refs)
             } else {
@@ -433,7 +426,8 @@ pub fn render_markdown(source: str) -> RenderedMarkdown {
     let lines = split_lines(source)
     let out = std.bytes.Bytes.new()
     let refs = Vec.new<ContentRef>()
-    render_blocks(lines, mut out, mut refs)
+    let seen_ids = Vec.new<str>()
+    render_blocks(lines, mut out, mut refs, mut seen_ids)
     let html = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
     RenderedMarkdown { html, refs }
 }

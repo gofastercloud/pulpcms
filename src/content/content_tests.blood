@@ -222,3 +222,84 @@ test "site graph refuses symlinks traversal duplicate slugs and missing targets"
         assert(e_io is ContentError.IoError { path: "no_such_dir", .. })
     }
 }
+
+test "emits deterministic deduplicated heading ids and parses custom anchor overrides" {
+    let md = r#"# Document Title
+
+## Getting Started
+
+## Getting Started
+
+## Getting Started
+
+### Features & Pricing
+
+#### API v2.0
+
+##### Read [Docs](https://example.com)
+
+###### Details {#custom_id-1}
+
+## Custom Anchor {#setup}
+
+## Custom Anchor {#setup}
+
+## Invalid Upper {#BadID}
+
+## Empty Override {#}
+
+## No Space{#stuck}
+
+## !!!
+
+# Overridden H1 {#top}
+"#
+    let rendered = render_markdown(md)
+    assert(rendered.html.contains("<h1>Document Title</h1>"))
+    assert(rendered.html.contains("<h2 id=\"getting-started\">Getting Started</h2>"))
+    assert(rendered.html.contains("<h2 id=\"getting-started-2\">Getting Started</h2>"))
+    assert(rendered.html.contains("<h2 id=\"getting-started-3\">Getting Started</h2>"))
+    assert(rendered.html.contains("<h3 id=\"features-pricing\">Features &amp; Pricing</h3>"))
+    assert(rendered.html.contains("<h4 id=\"api-v2-0\">API v2.0</h4>"))
+    assert(rendered.html.contains("<h5 id=\"read-docs\">Read <a href=\"https://example.com\">Docs</a></h5>"))
+    assert(rendered.html.contains("<h6 id=\"custom_id-1\">Details</h6>"))
+    assert(rendered.html.contains("<h2 id=\"setup\">Custom Anchor</h2>"))
+    assert(rendered.html.contains("<h2 id=\"setup-2\">Custom Anchor</h2>"))
+    assert(rendered.html.contains("<h2 id=\"invalid-upper-badid\">Invalid Upper {#BadID}</h2>"))
+    assert(rendered.html.contains("<h2 id=\"empty-override\">Empty Override {#}</h2>"))
+    assert(rendered.html.contains("<h2 id=\"no-space-stuck\">No Space{#stuck}</h2>"))
+    assert(rendered.html.contains("<h2 id=\"section\">!!!</h2>"))
+    assert(rendered.html.contains("<h1 id=\"top\">Overridden H1</h1>"))
+}
+
+test "wraps link-only CTA paragraphs with 1 to 4 links and leaves others plain" {
+    let one = render_markdown("[Get Started](/start)")
+    assert(one.html == "<div class=\"pulp-cta-row\">\n<a class=\"pulp-btn pulp-btn-primary\" href=\"/start\">Get Started</a>\n</div>\n")
+    assert(one.refs.len() == 1)
+    assert(one.refs[0] == ContentRef { kind: .Link, target: "/start" })
+
+    let two = render_markdown("[Primary](/a \"Go\")   [Secondary](/b)")
+    assert(two.html == "<div class=\"pulp-cta-row\">\n<a class=\"pulp-btn pulp-btn-primary\" href=\"/a\" title=\"Go\">Primary</a>\n<a class=\"pulp-btn pulp-btn-secondary\" href=\"/b\">Secondary</a>\n</div>\n")
+    assert(two.refs.len() == 2)
+
+    let four = render_markdown("[One](/1)\n[Two](/2)\t[Three](/3) [Four](/4)")
+    assert(four.html.contains("<div class=\"pulp-cta-row\">\n"))
+    assert(four.html.contains("<a class=\"pulp-btn pulp-btn-primary\" href=\"/1\">One</a>"))
+    assert(four.html.contains("<a class=\"pulp-btn pulp-btn-secondary\" href=\"/2\">Two</a>"))
+    assert(four.html.contains("<a class=\"pulp-btn pulp-btn-secondary\" href=\"/3\">Three</a>"))
+    assert(four.html.contains("<a class=\"pulp-btn pulp-btn-secondary\" href=\"/4\">Four</a>"))
+    assert(four.refs.len() == 4)
+
+    let five = render_markdown("[One](/1) [Two](/2) [Three](/3) [Four](/4) [Five](/5)")
+    assert(!five.html.contains("pulp-cta-row"))
+    assert(five.html.starts_with("<p>"))
+    assert(five.refs.len() == 5)
+
+    let mixed = render_markdown("[Docs](/docs) and [Guide](/guide)")
+    assert(!mixed.html.contains("pulp-cta-row"))
+    assert(mixed.html.starts_with("<p>"))
+
+    let unsafe_cta = render_markdown("[Trap](javascript:boom) [Safe](/ok)")
+    assert(unsafe_cta.html.contains("<a class=\"pulp-btn pulp-btn-primary\" href=\"\">Trap</a>"))
+    assert(unsafe_cta.html.contains("<a class=\"pulp-btn pulp-btn-secondary\" href=\"/ok\">Safe</a>"))
+}
