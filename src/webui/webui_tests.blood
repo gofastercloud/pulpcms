@@ -1,0 +1,280 @@
+namespace pulpcms.webui
+
+priv fn seed_workspace(slop_body: str, gate_passed: bool) needs { std.sys.Fs } fails { std.sys.IoError, pulpcms.media.MediaError, pulpcms.release.ReleaseError } {
+    std.sys.Fs.make_dir_all("content")?
+    std.sys.Fs.make_dir_all("assets")?
+    std.sys.Fs.make_dir_all("dist")?
+    std.sys.Fs.make_dir_all("dist/.well-known")?
+    std.sys.Fs.make_dir_all(".pulpcms/releases")?
+    let manifest = """
+[workspace]
+name = "demo"
+content_dir = "content"
+output_dir = "dist"
+assets_dir = "assets"
+release_mode = "approval"
+
+[gates]
+a11y = true
+seo = true
+lighthouse_min = 90
+slop_max = 25
+
+[site]
+title = "BorderSquirrel"
+base_url = "https://bordersquirrel.example"
+deploy_target = "cloudflare_pages"
+"""
+    std.sys.write_text("pulp.toml", manifest)?
+    let page_md = """
++++
+title = "Home"
+slug = "index"
+date = "2026-12-30"
+status = "published"
+description = "Editorial static site built with PulpCMS."
++++
+
+${slop_body}
+"""
+    std.sys.write_text("content/index.md", std.text.trim_start(page_md))?
+    let html = """
+<!doctype html>
+<html lang="en-AU"><head>
+<meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Home | BorderSquirrel</title>
+<meta name="description" content="Editorial static site." />
+<link rel="canonical" href="https://bordersquirrel.example/" />
+<meta property="og:type" content="website" /><meta property="og:title" content="Home" />
+<meta property="og:description" content="Editorial static site." /><meta property="og:url" content="https://bordersquirrel.example/" />
+<meta name="twitter:card" content="summary" /><meta name="twitter:title" content="Home" /><meta name="twitter:description" content="Editorial static site." />
+<script type="application/ld+json">{"@context":"https://schema.org","name":"Home"}</script>
+</head><body><main><h1>Home</h1><p>${slop_body}</p></main></body></html>
+"""
+    std.sys.write_text("dist/index.html", html)?
+    std.sys.write_text("dist/robots.txt", "User-agent: *\nAllow: /\nSitemap: https://bordersquirrel.example/sitemap.xml\n")?
+    std.sys.write_text("dist/sitemap.xml", "<?xml version=\"1.0\"?><urlset><url><loc>https://bordersquirrel.example/</loc></url></urlset>")?
+    std.sys.write_text("dist/llms.txt", "# BorderSquirrel\nSummary\n")?
+    std.sys.write_text("dist/llms-full.txt", "# BorderSquirrel\nFull text\n")?
+    std.sys.write_text("dist/.well-known/security.txt", "Contact: mailto:sec@bordersquirrel.example\nExpires: 2028-01-01T00:00:00Z\n")?
+    std.sys.write_text("dist/_headers", "/*\n  Content-Security-Policy: default-src 'self'; object-src 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=31536000\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n  Permissions-Policy: camera=()\n  X-Frame-Options: DENY\n")?
+    std.sys.write_text("dist/feed.xml", "<rss><channel><title>BorderSquirrel</title><link>https://bordersquirrel.example/</link></channel></rss>")?
+    std.sys.write_text("dist/manifest.webmanifest", "{\"name\":\"BorderSquirrel\",\"short_name\":\"BS\",\"start_url\":\"/\",\"display\":\"standalone\"}")?
+    std.sys.write_text("dist/404.html", "<!doctype html><html lang=\"en-AU\"><body><main><h1>404 Not Found</h1><a href=\"/\">Home</a></main></body></html>")?
+    let svg_text = "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+    let svg_bytes = str_to_bytes(svg_text)
+    let mm = pulpcms.media.MediaManifest { version: 1, entries: Vec.new() }
+    mm.entries.push(pulpcms.media.MediaAssetEntry {
+        slug: "hero-banner", path: "hero.svg",
+        sha256: pulpcms.media.sha256_hex(svg_bytes), sha12: pulpcms.media.sha12_hex(svg_bytes),
+        format: "svg", bytes: svg_bytes.len(), width: 1200, height: 630, alt: "Editorial banner",
+    })
+    pulpcms.media.save_media_manifest(mm, "assets/manifest.json")?
+    std.sys.write_text("assets/hero.svg", svg_text)?
+    let status = if gate_passed { "pending_approval" } else { "blocked_by_gate" }
+    let rec = pulpcms.release.ReleaseRecord {
+        version: 1, release_id: "rel-001", site_id: "main", mode: "approval",
+        target: "cloudflare_pages", status, output_dir: "dist",
+        gate_passed, gate_reasons: if gate_passed { Vec.new() } else { let r = Vec.new<str>(); r.push("a11y failed"); r },
+        lighthouse_score: if gate_passed { 98 } else { 62 }, slop_score: if gate_passed { 5 } else { 60 },
+        created_at: "2026-12-30T00:00:00Z",
+    }
+    let _ = pulpcms.release.save_release_record(".pulpcms/releases", rec)?
+}
+
+priv fn make_test_cfg() -> ServeConfig {
+    ServeConfig { manifest_path: "pulp.toml", site_id: "main", host: "127.0.0.1", port: 4173, release_id: "rel-001" }
+}
+
+priv fn body_text(resp: HttpResponse) -> str {
+    try { std.text.from_utf8_slice(resp.body_bytes)? } catch { _ => "" }
+}
+
+test "security helpers enforce loopback, CSRF, traversal, and extension allow-list" {
+    assert(is_loopback_host("127.0.0.1"))
+    assert(is_loopback_host("localhost"))
+    assert(is_loopback_host("::1"))
+    assert(!is_loopback_host("0.0.0.0"))
+    assert(!is_loopback_host("example.com"))
+    assert(constant_time_eq("abc123", "abc123"))
+    assert(!constant_time_eq("abc123", "abc124"))
+    assert(!constant_time_eq("abc", "abcd"))
+    let bad_path = try { require_safe_ui_path("../secret.md")?; false } catch { _ => true }
+    assert(bad_path)
+    let bad_csrf = try { require_csrf("expected", "wrong")?; false } catch { _ => true }
+    assert(bad_csrf)
+    let bad_origin = try { require_same_origin("https://evil.example", "127.0.0.1", 4173)?; false } catch { _ => true }
+    assert(bad_origin)
+    require_same_origin("http://127.0.0.1:4173", "127.0.0.1", 4173)?
+    require_allowed_host("127.0.0.1:4173", 4173)?
+    require_allowed_host("LOCALHOST:4173", 4173)?
+    require_allowed_host("[::1]:4173", 4173)?
+    let bad_hosts = ["", "evil.example:4173", "evil.example", "127.0.0.1", "127.0.0.1:9999", "127.0.0.1.evil.example:4173", "::1:4173"]
+    for h in bad_hosts {
+        let refused = try { require_allowed_host(h, 4173)?; false } catch { _ => true }
+        assert(refused)
+    }
+    assert(content_type_for_asset("hero.png") == .Some("image/png"))
+    assert(content_type_for_asset("clip.mp4") == .Some("video/mp4"))
+    assert(content_type_for_asset("shell.sh") == .None)
+    assert(percent_decode("hello+world%21%0A") == "hello world!\n")
+}
+
+test "renders desktop 1440px and mobile 390px live preview workspace with strict headers" {
+    provide { std.sys.MemFs } {
+        seed_workspace("Clean editorial prose for our readers.", true)?
+        let state = load_server_state(make_test_cfg(), "tok-preview")?
+        let desk_req = parse_http_request("GET /?tab=preview&viewport=desktop&slug=index HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let desk_resp = handle_request(mut state, desk_req)
+        let desk_html = body_text(desk_resp)
+        assert(desk_resp.status == 200)
+        assert(desk_html.contains("1440px"))
+        assert(desk_html.contains("pulp-preview-desktop"))
+        assert(desk_html.contains("sandbox=\"allow-same-origin\""))
+        assert(desk_html.contains("/preview/index"))
+        let mob_req = parse_http_request("GET /?tab=preview&viewport=mobile&slug=index HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let mob_resp = handle_request(mut state, mob_req)
+        let mob_html = body_text(mob_resp)
+        assert(mob_resp.status == 200)
+        assert(mob_html.contains("390px"))
+        assert(mob_html.contains("pulp-preview-mobile"))
+        let prev_req = parse_http_request("GET /preview/index HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let prev_resp = handle_request(mut state, prev_req)
+        assert(prev_resp.status == 200)
+        let wire = try { std.text.from_utf8_slice(format_http_response(prev_resp))? } catch { _ => "" }
+        assert(wire.contains("frame-ancestors 'self'"))
+        assert(wire.contains("script-src 'none'"))
+        assert(wire.contains("X-Content-Type-Options: nosniff"))
+    }
+}
+
+test "renders scorecards with avg/peak SlopTotal and inline slop hotspot highlighting" {
+    provide { std.sys.MemFs } {
+        let sloppy = "In today's fast-paced world, we delve into seamless synergy as a transformative game-changer."
+        seed_workspace(sloppy, true)?
+        let state = load_server_state(make_test_cfg(), "tok-score")?
+        let req = parse_http_request("GET /?tab=scorecards&slug=index HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let resp = handle_request(mut state, req)
+        let html = body_text(resp)
+        assert(resp.status == 200)
+        assert(html.contains("SlopTotal Average"))
+        assert(html.contains("SlopTotal Peak"))
+        assert(html.contains("Lighthouse Composite"))
+        assert(html.contains("pulp-slop-hotspot"))
+        assert(html.contains("data-reasons="))
+        let api_req = parse_http_request("GET /api/scorecard HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let api_resp = handle_request(mut state, api_req)
+        let json = body_text(api_resp)
+        assert(api_resp.status == 200)
+        assert(json.contains("\"slop_avg\":"))
+        assert(json.contains("\"slop_peak\":"))
+        assert(json.contains("\"slop_hotspots\":"))
+    }
+}
+
+test "renders asset gallery and refuses unsafe or disallowed asset requests" {
+    provide { std.sys.MemFs } {
+        seed_workspace("Short readable paragraph.", true)?
+        let state = load_server_state(make_test_cfg(), "tok-asset")?
+        let gal_req = parse_http_request("GET /?tab=assets HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let gal_html = body_text(handle_request(mut state, gal_req))
+        assert(gal_html.contains("hero-banner"))
+        assert(gal_html.contains("ALT OK"))
+        assert(gal_html.contains("1200×630"))
+        let ok_req = parse_http_request("GET /assets/hero.svg HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let ok_resp = handle_request(mut state, ok_req)
+        assert(ok_resp.status == 200)
+        assert(ok_resp.content_type == "image/svg+xml")
+        let trav_req = parse_http_request("GET /assets/../pulp.toml HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        assert(handle_request(mut state, trav_req).status == 403)
+        let bad_ext = parse_http_request("GET /assets/script.sh HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        assert(handle_request(mut state, bad_ext).status == 403)
+    }
+}
+
+test "quick-edit escapes HTML, rejects invalid frontmatter fail-closed, and saves valid edits" {
+    provide { std.sys.MemFs } {
+        seed_workspace("Original body with <script>alert(1)</script>.", true)?
+        let state = load_server_state(make_test_cfg(), "tok-edit")?
+        let view_req = parse_http_request("GET /?tab=edit&slug=index HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let view_html = body_text(handle_request(mut state, view_req))
+        assert(view_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        assert(!view_html.contains("<script>alert(1)</script>"))
+        let bad_csrf_req = parse_http_request("POST /action/edit HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\ncsrf_token=wrong&path=index.md&slug=index&content=x")?
+        assert(handle_request(mut state, bad_csrf_req).status == 403)
+        let bad_fm_req = parse_http_request("POST /action/edit HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nOrigin: http://127.0.0.1:4173\r\n\r\ncsrf_token=tok-edit&path=index.md&slug=index&content=no+frontmatter+here")?
+        let bad_fm_resp = handle_request(mut state, bad_fm_req)
+        assert(bad_fm_resp.status == 400)
+        assert(std.sys.Fs.read_text("content/index.md")?.contains("Original body"))
+        let valid_md = "%2B%2B%2B%0Atitle+%3D+%22Updated%22%0Aslug+%3D+%22index%22%0Adate+%3D+%222026-12-30%22%0Astatus+%3D+%22published%22%0A%2B%2B%2B%0AUpdated+clean+copy."
+        let ok_req = parse_http_request("POST /action/edit HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nOrigin: http://127.0.0.1:4173\r\n\r\ncsrf_token=tok-edit&path=index.md&slug=index&content=${valid_md}")?
+        let ok_resp = handle_request(mut state, ok_req)
+        assert(ok_resp.status == 200)
+        assert(std.sys.Fs.read_text("content/index.md")?.contains("Updated clean copy."))
+    }
+}
+
+test "release approval persists feedback comments and refuses approval when gate fails" {
+    provide { std.sys.MemFs } {
+        seed_workspace("Clean verified prose.", true)?
+        let state = load_server_state(make_test_cfg(), "tok-rel")?
+        let app_req = parse_http_request("POST /action/approve HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nOrigin: http://127.0.0.1:4173\r\n\r\ncsrf_token=tok-rel&slug=index&by=dave&note=Looks+good+%3Cb%3Eship%3C%2Fb%3E")?
+        let app_resp = handle_request(mut state, app_req)
+        let app_html = body_text(app_resp)
+        assert(app_resp.status == 200)
+        assert(app_html.contains("approved"))
+        assert(app_html.contains("dave"))
+        assert(app_html.contains("&lt;b&gt;ship&lt;/b&gt;"))
+        let loaded = pulpcms.release.load_release_record(".pulpcms/releases", "rel-001")?
+        assert(loaded.status == "approved")
+        assert(loaded.decided_by == "dave")
+        assert(loaded.decision_note == "Looks good <b>ship</b>")
+    }
+    provide { std.sys.MemFs } {
+        seed_workspace("Clean verified prose.", false)?
+        let state = load_server_state(make_test_cfg(), "tok-block")?
+        let blocked_req = parse_http_request("POST /action/approve HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nOrigin: http://127.0.0.1:4173\r\n\r\ncsrf_token=tok-block&slug=index&by=dave&note=try+bypass")?
+        let blocked_resp = handle_request(mut state, blocked_req)
+        assert(blocked_resp.status == 409)
+        let still_blocked = pulpcms.release.load_release_record(".pulpcms/releases", "rel-001")?
+        assert(still_blocked.status == "blocked_by_gate")
+        let rej_req = parse_http_request("POST /action/reject HTTP/1.1\r\nHost: 127.0.0.1:4173\r\nOrigin: http://127.0.0.1:4173\r\n\r\ncsrf_token=tok-block&slug=index&by=dave&note=Fix+contrast")?
+        assert(handle_request(mut state, rej_req).status == 409)
+    }
+}
+
+test "refuses non-loopback serve host and serves healthz JSON" {
+    provide { std.sys.MemFs } {
+        seed_workspace("Clean prose.", true)?
+        let bad_cfg = ServeConfig { manifest_path: "pulp.toml", site_id: "main", host: "0.0.0.0", port: 4173 }
+        let refused = try { let _ = load_server_state(bad_cfg, "tok-x")?; false } catch { _ => true }
+        assert(refused)
+        let state = load_server_state(make_test_cfg(), "tok-hz")?
+        let req = parse_http_request("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:4173\r\n\r\n")?
+        let resp = handle_request(mut state, req)
+        assert(resp.status == 200)
+        assert(body_text(resp) == "{\"ok\":true}")
+    }
+}
+
+test "refuses non-loopback, wrong-port, or missing Host headers with 403" {
+    provide { std.sys.MemFs } {
+        seed_workspace("Sensitive operator draft.", true)?
+        let state = load_server_state(make_test_cfg(), "tok-host")?
+        let routes = ["/", "/preview/index", "/api/scorecard", "/healthz"]
+        for route in routes {
+            let rebind = parse_http_request("GET ${route} HTTP/1.1\r\nHost: attacker.example:4173\r\n\r\n")?
+            let r1 = handle_request(mut state, rebind)
+            assert(r1.status == 403)
+            assert(!body_text(r1).contains("tok-host"))
+            let wrong_port = parse_http_request("GET ${route} HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n")?
+            assert(handle_request(mut state, wrong_port).status == 403)
+            let no_host = parse_http_request("GET ${route} HTTP/1.1\r\n\r\n")?
+            assert(handle_request(mut state, no_host).status == 403)
+        }
+        let lh_req = parse_http_request("GET / HTTP/1.1\r\nHost: localhost:4173\r\n\r\n")?
+        assert(handle_request(mut state, lh_req).status == 200)
+        let v6_req = parse_http_request("GET /preview/index HTTP/1.1\r\nHost: [::1]:4173\r\n\r\n")?
+        assert(handle_request(mut state, v6_req).status == 200)
+    }
+}

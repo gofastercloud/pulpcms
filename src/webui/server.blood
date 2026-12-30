@@ -1,0 +1,350 @@
+namespace pulpcms.webui
+
+/// Configuration parsed from `pulpcms serve` CLI flags.
+@derive(Eq, Show)
+pub struct ServeConfig {
+    manifest_path: str = "pulp.toml",
+    site_id: str = "",
+    host: str = "127.0.0.1",
+    port: u16 = 4173,
+    state_dir: str = pulpcms.release.RELEASE_STATE_DIR,
+    release_id: str = "",
+    now_iso: str = "2026-12-30T00:00:00Z",
+    require_aaa: bool = false,
+    once: bool = false,
+}
+
+/// Mutable in-memory state held for the lifetime of a `pulpcms serve` session.
+@derive(Eq, Show)
+pub struct ServerState {
+    manifest: pulpcms.config.Manifest,
+    site: pulpcms.config.SiteConfig,
+    tokens: pulpcms.design.TokenSet,
+    state_dir: str,
+    release_id: str,
+    csrf_token: str,
+    now_iso: str,
+    require_aaa: bool,
+    host: str,
+    port: u16,
+    comments: Vec<ReleaseComment>,
+}
+
+priv fn make_response(status: u16, reason: str, content_type: str, is_preview: bool, move body: Vec<u8>) -> HttpResponse {
+    HttpResponse { status, reason: reason.clone(), content_type: content_type.clone(), headers: security_headers(is_preview), body_bytes: body }
+}
+
+priv fn error_response(state: ServerState, status: u16, reason: str, message: str) -> HttpResponse {
+    make_response(status, reason, "text/html; charset=utf-8", false, str_to_bytes(render_error_page(status, reason, message, state.tokens)))
+}
+
+priv fn header_or_empty(headers: Map<str, str>, key: str) -> str {
+    try { headers.get(key)?.clone() } catch { _ => "" }
+}
+
+priv fn build_asset_summaries(site: pulpcms.config.SiteConfig) -> Vec<AssetSummary> needs { std.sys.Fs } {
+    let out = Vec.new<AssetSummary>()
+    let manifest_path = pulpcms.media.join_media_path(site.assets_dir, "manifest.json")
+    let loaded: Option<pulpcms.media.MediaManifest> = try {
+        if ensure_no_symlink_chain(manifest_path)? { .Some(pulpcms.media.load_media_manifest(manifest_path)?) } else { .None }
+    } catch { _ => .None }
+    match loaded {
+        .Some(mm) => {
+            for e in mm.entries {
+                let low = std.text.ascii_lower_str(e.format)
+                out.push(AssetSummary {
+                    slug: e.slug.clone(), path: e.path.clone(), format: e.format.clone(), bytes: e.bytes,
+                    width: e.width, height: e.height, alt: e.alt.clone(), sha12: e.sha12.clone(),
+                    is_video: low == "mp4" || low == "webm",
+                })
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+priv fn resolve_active_page(
+    site: pulpcms.config.SiteConfig,
+    requested_slug: str,
+) -> (Vec<str>, str, str, str, str) needs { std.sys.Fs } {
+    let graph_opt: Option<pulpcms.content.SiteGraph> = try {
+        .Some(pulpcms.content.build_site_graph(site.content_dir, site.assets_dir)?)
+    } catch { _ => .None }
+    let .Some(g) = graph_opt else {
+        return (Vec.new<str>(), "index", "${site.content_dir}/index.md", "", "")
+    }
+    let slugs = Vec.new<str>()
+    for n in g.nodes { slugs.push(n.frontmatter.slug.clone()) }
+    if slugs.is_empty() { return (slugs, "index", "${site.content_dir}/index.md", "", "") }
+    let active_slug = slugs[0].clone()
+    for s in slugs { if s == requested_slug { active_slug = s.clone() } }
+    let .Some(node) = pulpcms.content.find_by_slug(g, active_slug) else {
+        return (slugs, active_slug, "${site.content_dir}/index.md", "", "")
+    }
+    let raw_md = try { read_safe_ui_text(site.content_dir, node.rel_path)? } catch { _ => node.body.clone() }
+    (slugs, active_slug, node.rel_path.clone(), raw_md, pulpcms.gate.strip_html_to_text(node.html))
+}
+
+priv fn build_view_model(
+    state: ServerState, tab: OperatorTab, vp: ViewportMode, requested_slug: str, flash: str, flash_is_error: bool,
+) -> OperatorViewModel needs { std.sys.Fs } {
+    let (slugs, active_slug, active_path, raw_md, rendered_prose) = resolve_active_page(state.site, requested_slug)
+    let summary = pulpcms.gate.evaluate_site_gates(
+        state.site.output_dir, state.manifest.gates, pulpcms.gate.BudgetConfig {}, state.now_iso, state.require_aaa,
+    )
+    let rel_opt: Option<pulpcms.release.ReleaseRecord> = if state.release_id.is_empty() { .None } else {
+        try { .Some(pulpcms.release.load_release_record(state.state_dir, state.release_id)?) } catch { _ => .None }
+    }
+    OperatorViewModel {
+        site_id: state.site.id.clone(), site_title: state.site.title.clone(),
+        active_tab: tab, viewport: vp, active_slug: active_slug.clone(), active_path,
+        page_slugs: slugs, preview_url: "/preview/${active_slug}", raw_markdown: raw_md,
+        rendered_prose, summary, gates: state.manifest.gates, assets: build_asset_summaries(state.site),
+        release: rel_opt, comments: state.comments.clone(), csrf_token: state.csrf_token.clone(),
+        flash: flash.clone(), flash_is_error,
+    }
+}
+
+priv fn verify_post_auth(state: ServerState, req: HttpRequest, form: Map<str, str>) -> Option<HttpResponse> {
+    let err_opt: Option<WebUiError> = try {
+        require_same_origin(header_or_empty(req.headers, "origin"), state.host, state.port)?
+        require_csrf(state.csrf_token, header_or_empty(form, "csrf_token"))?
+        .None
+    } catch { e => .Some(e) }
+    match err_opt {
+        .Some(e) => .Some(error_response(state, 403, "Forbidden", "${e}")),
+        .None => .None,
+    }
+}
+
+priv fn handle_edit_post(state: ServerState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    let form = parse_form_urlencoded(req.body)
+    match verify_post_auth(state, req, form) { .Some(r) => return r, .None => () }
+    let rel_path = header_or_empty(form, "path")
+    let slug = header_or_empty(form, "slug")
+    let content = header_or_empty(form, "content")
+    let save_res: Result<(), WebUiError> = try {
+        require_safe_ui_path(rel_path)?
+        let _ = try { pulpcms.content.parse_frontmatter(content)? } catch {
+            e => fail WebUiError.BadRequest { message: "frontmatter validation failed: ${e}" }
+        }
+        write_safe_ui_text(pulpcms.media.join_media_path(state.site.content_dir, rel_path), content)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match save_res {
+        .Ok(()) => {
+            let vm = build_view_model(state, .Edit, .Desktop, slug, "Saved '${rel_path}' after strict frontmatter validation.", false)
+            make_response(200, "OK", "text/html; charset=utf-8", false, str_to_bytes(render_operator_page(vm, state.tokens)))
+        }
+        .Err(e) => {
+            let vm = build_view_model(state, .Edit, .Desktop, slug, "Save refused: ${e}", true)
+            make_response(400, "Bad Request", "text/html; charset=utf-8", false, str_to_bytes(render_operator_page(vm, state.tokens)))
+        }
+    }
+}
+
+priv fn handle_decision_post(mut state: ServerState, req: HttpRequest, approve: bool) -> HttpResponse needs { std.sys.Fs } {
+    let form = parse_form_urlencoded(req.body)
+    match verify_post_auth(state, req, form) { .Some(r) => return r, .None => () }
+    if state.release_id.is_empty() {
+        return error_response(state, 409, "Conflict", "no release_id configured for this server session")
+    }
+    let slug = header_or_empty(form, "slug")
+    let dec_res: Result<pulpcms.release.ReleaseRecord, WebUiError> = try {
+        let actor = require_clean_field("by", header_or_empty(form, "by"), 80)?
+        let note = sanitise_comment(header_or_empty(form, "note"))?
+        let rec = try { pulpcms.release.load_release_record(state.state_dir, state.release_id)? } catch {
+            e => fail WebUiError.Conflict { message: "${e}" }
+        }
+        let next = try {
+            pulpcms.release.apply_approval_decision(rec, pulpcms.release.ApprovalDecision {
+                approved: approve, actor: actor.clone(), note: note.clone(), decided_at: state.now_iso.clone(),
+            })?
+        } catch { e => fail WebUiError.Conflict { message: "${e}" } }
+        let _ = try { pulpcms.release.save_release_record(state.state_dir, next.clone())? } catch {
+            e => fail WebUiError.IoError { path: state.state_dir.clone(), message: "${e}" }
+        }
+        state.comments.push(ReleaseComment { author: actor, note, status: next.status.clone(), created_at: state.now_iso.clone() })
+        .Ok(next)
+    } catch { e => .Err(e) }
+    match dec_res {
+        .Ok(rec) => {
+            let vm = build_view_model(state, .Release, .Desktop, slug, "Release ${rec.release_id} updated to '${rec.status}'.", false)
+            make_response(200, "OK", "text/html; charset=utf-8", false, str_to_bytes(render_operator_page(vm, state.tokens)))
+        }
+        .Err(e) => {
+            let vm = build_view_model(state, .Release, .Desktop, slug, "Decision refused: ${e}", true)
+            make_response(409, "Conflict", "text/html; charset=utf-8", false, str_to_bytes(render_operator_page(vm, state.tokens)))
+        }
+    }
+}
+
+priv fn scorecard_json(summary: pulpcms.gate.SiteGateSummary) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    pulpcms.release.push_json_bool(mut out, "passed", summary.passed, false)
+    pulpcms.media.push_json_u64(mut out, "lighthouse_composite", summary.lighthouse.composite, true)
+    pulpcms.media.push_json_u64(mut out, "lighthouse_accessibility", summary.lighthouse.accessibility, true)
+    pulpcms.media.push_json_u64(mut out, "lighthouse_seo", summary.lighthouse.seo, true)
+    pulpcms.media.push_json_u64(mut out, "slop_avg", summary.slop.avg_score, true)
+    pulpcms.media.push_json_u64(mut out, "slop_peak", summary.slop.peak_score, true)
+    pulpcms.media.push_json_u64(mut out, "slop_hotspots", summary.slop.hotspots.len(), true)
+    out.push_str("}")
+    try { out.to_str()? } catch { _ => "{\"passed\":false}" }
+}
+
+priv fn serve_asset(state: ServerState, rel_path: str) -> HttpResponse needs { std.sys.Fs } {
+    let .Some(ctype) = content_type_for_asset(rel_path) else {
+        return error_response(state, 403, "Forbidden", "asset extension not allowed")
+    }
+    let primary: Result<Vec<u8>, WebUiError> = try { .Ok(read_safe_ui_bytes(state.site.assets_dir, rel_path)?) } catch { e => .Err(e) }
+    match primary {
+        .Ok(bytes) => make_response(200, "OK", ctype, false, bytes.clone()),
+        .Err(.NotFound { .. }) => {
+            try { make_response(200, "OK", ctype, false, read_safe_ui_bytes(state.site.output_dir, rel_path)?) } catch {
+                e => error_response(state, 404, "Not Found", "${e}")
+            }
+        }
+        .Err(e) => error_response(state, 403, "Forbidden", "${e}")
+    }
+}
+
+/// Routes a single HTTP request purely against `ServerState` and `std.sys.Fs` (MemFs-testable).
+pub fn handle_request(mut state: ServerState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    let host_err: Option<WebUiError> = try {
+        require_allowed_host(header_or_empty(req.headers, "host"), state.port)?
+        .None
+    } catch { e => .Some(e) }
+    match host_err {
+        .Some(e) => return error_response(state, 403, "Forbidden", "${e}"),
+        .None => (),
+    }
+    if req.path == "/healthz" && req.method == "GET" {
+        return make_response(200, "OK", "application/json; charset=utf-8", false, str_to_bytes("{\"ok\":true}"))
+    }
+    if req.path == "/api/scorecard" && req.method == "GET" {
+        let sum = pulpcms.gate.evaluate_site_gates(
+            state.site.output_dir, state.manifest.gates, pulpcms.gate.BudgetConfig {}, state.now_iso, state.require_aaa,
+        )
+        return make_response(200, "OK", "application/json; charset=utf-8", false, str_to_bytes(scorecard_json(sum)))
+    }
+    if (req.path == "/" || req.path == "/ui") && req.method == "GET" {
+        let tab = parse_operator_tab(header_or_empty(req.query, "tab"))
+        let vp = parse_viewport_mode(header_or_empty(req.query, "viewport"))
+        let vm = build_view_model(state, tab, vp, header_or_empty(req.query, "slug"), "", false)
+        return make_response(200, "OK", "text/html; charset=utf-8", false, str_to_bytes(render_operator_page(vm, state.tokens)))
+    }
+    if req.path.starts_with("/preview/") && req.method == "GET" {
+        let raw_slug = pulpcms.gate.slice_str(req.path, 9, req.path.len())
+        return try {
+            let rel = preview_output_rel_path(raw_slug)?
+            make_response(200, "OK", "text/html; charset=utf-8", true, read_safe_ui_bytes(state.site.output_dir, rel)?)
+        } catch {
+            WebUiError.UnsafePath { .. } => error_response(state, 403, "Forbidden", "unsafe preview path")
+            WebUiError.SymlinkRefused { .. } => error_response(state, 403, "Forbidden", "symlink refused")
+            e => error_response(state, 404, "Not Found", "${e}")
+        }
+    }
+    if req.path.starts_with("/assets/") && req.method == "GET" {
+        return serve_asset(state, pulpcms.gate.slice_str(req.path, 8, req.path.len()))
+    }
+    if req.path == "/action/edit" && req.method == "POST" { return handle_edit_post(state, req) }
+    if req.path == "/action/approve" && req.method == "POST" { return handle_decision_post(mut state, req, true) }
+    if req.path == "/action/reject" && req.method == "POST" { return handle_decision_post(mut state, req, false) }
+    error_response(state, 404, "Not Found", "route not found")
+}
+
+/// Loads manifest, resolves the target site and design tokens, and constructs `ServerState`.
+pub fn load_server_state(cfg: ServeConfig, csrf_token: str) -> ServerState needs { std.sys.Fs } fails { WebUiError } {
+    if !is_loopback_host(cfg.host) { fail .Forbidden { message: "refusing non-loopback bind host '${cfg.host}'" } }
+    require_safe_ui_path(cfg.manifest_path)?
+    if !ensure_no_symlink_chain(cfg.manifest_path)? { fail .NotFound { path: cfg.manifest_path.clone() } }
+    let raw = try { std.sys.Fs.read_text(cfg.manifest_path)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: cfg.manifest_path.clone(), message: "failed to read manifest" }
+        std.Malformed { .. } => fail .SerialiseError { message: "invalid UTF-8 in manifest" }
+    }
+    let (core_toml, _hygiene) = try { pulpcms.build.extract_hygiene_config(raw)? } catch {
+        e => fail .InvalidInput { field: "manifest", message: "${e}" }
+    }
+    let manifest = try { pulpcms.config.parse_manifest(core_toml)? } catch {
+        e => fail .InvalidInput { field: "manifest", message: "${e}" }
+    }
+    let selected = if cfg.site_id.is_empty() { manifest.sites[0].id.clone() } else { cfg.site_id.clone() }
+    let site_idx = manifest.sites.len()
+    for i in 0..manifest.sites.len() { if manifest.sites[i].id == selected { site_idx = i; break } }
+    if site_idx >= manifest.sites.len() { fail .NotFound { path: selected } }
+    let ds = try { pulpcms.config.resolve_design(manifest, selected)? } catch {
+        e => fail .InvalidInput { field: "design", message: "${e}" }
+    }
+    ServerState {
+        manifest: manifest.clone(), site: manifest.sites[site_idx].clone(),
+        tokens: pulpcms.design.apply_design_system_defaults(pulpcms.design.TokenSet {}, ds),
+        state_dir: cfg.state_dir.clone(), release_id: cfg.release_id.clone(),
+        csrf_token: csrf_token.clone(), now_iso: cfg.now_iso.clone(), require_aaa: cfg.require_aaa,
+        host: cfg.host.clone(), port: cfg.port, comments: Vec.new(),
+    }
+}
+
+priv fn apply_serve_flag(mut cfg: ServeConfig, arg: str, val: str) -> Result<(), str> {
+    match arg {
+        "--config" | "-c" => cfg.manifest_path = val.clone(),
+        "--site" | "-s" => cfg.site_id = val.clone(),
+        "--host" => cfg.host = val.clone(),
+        "--state-dir" => cfg.state_dir = val.clone(),
+        "--release-id" => cfg.release_id = val.clone(),
+        "--now" => cfg.now_iso = val.clone(),
+        "--port" | "-p" => {
+            let p = try { std.num.parse_u64(val)? } catch { _ => return .Err("invalid port '${val}'") }
+            if p == 0 || p > 65535 { return .Err("port out of range: '${val}'") }
+            cfg.port = p.to_u16()
+        }
+        _ => return .Err("unknown flag '${arg}'"),
+    }
+    .Ok(())
+}
+
+priv fn parse_serve_args(args: [str]) -> Result<ServeConfig, str> {
+    let cfg = ServeConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--aaa" { cfg.require_aaa = true; i = i + 1; continue }
+        if arg == "--once" { cfg.once = true; i = i + 1; continue }
+        if i + 1 >= args.len() { return .Err("missing value for '${arg}'") }
+        match apply_serve_flag(mut cfg, arg, args[i + 1]) { .Ok(()) => (), .Err(m) => return .Err(m) }
+        i = i + 2
+    }
+    .Ok(cfg)
+}
+
+/// CLI entry point for `pulpcms serve [--config <path>] [--site <id>] [--host <ip>] [--port <n>]`.
+pub fn run_serve_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let cfg = match parse_serve_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => { std.sys.Stdio.eprintln("pulpcms serve: ${msg}"); return 2 }
+    }
+    let state = try { load_server_state(cfg, generate_csrf_token()?)? } catch {
+        e => { std.sys.Stdio.eprintln("pulpcms serve: ${e}"); return 1 }
+    }
+    let addr = if cfg.host == "::1" || cfg.host == "[::1]" {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, cfg.port)
+    } else { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, cfg.port) }
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch {
+        e => { std.sys.Stdio.eprintln("pulpcms serve: listen failed: ${e}"); return 1 }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Stdio.write_out("pulpcms serve: http://${cfg.host}:${cfg.port}/ (site=${state.site.id})\n")? } catch { _ => () }
+    while true {
+        let fd = try { std.sys.Net.accept(listener)? } catch { _ => break }
+        let buf = std.bytes.Bytes.new()
+        let _ = try { std.sys.Net.recv_upto(fd, mut buf, MAX_BODY_BYTES + 16384)? } catch { _ => 0 }
+        let raw = try { buf.to_str()? } catch { _ => "" }
+        let parsed: Result<HttpRequest, WebUiError> = try { .Ok(parse_http_request(raw)?) } catch { e => .Err(e) }
+        let resp = match parsed { .Ok(req) => handle_request(mut state, req), .Err(e) => error_response(state, 400, "Bad Request", "${e}") }
+        let _ = try { std.sys.Net.send(fd, format_http_response(resp))? } catch { _ => () }
+        std.sys.Net.close_quiet(move fd)
+        if cfg.once { break }
+    }
+    0
+}

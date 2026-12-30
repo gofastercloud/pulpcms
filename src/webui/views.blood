@@ -1,0 +1,202 @@
+namespace pulpcms.webui
+
+// Pure Blood 1P Operator & Approval Web UI shell driven by `pulpcms.design.TokenSet`.
+// Note: once `package.blood` declares the optional `ui.web` dependency, a thin host
+// adapter can bind these immutable view models directly to `ui.web.Surface<Msg>`.
+
+/// Surface dimensions and accessibility preferences for the active preview viewport.
+@derive(Eq, Show)
+pub struct WebSurfaceDescriptor {
+    width: u32,
+    height: u32,
+    title: str,
+    reduced_motion: bool,
+}
+
+/// Computes the canonical `1440x900` desktop or `390x844` mobile preview surface descriptor.
+pub fn viewport_surface(mode: ViewportMode, site_title: str) -> WebSurfaceDescriptor {
+    match mode {
+        .Desktop => WebSurfaceDescriptor { width: 1440, height: 900, title: "${site_title} — Desktop 1440px", reduced_motion: true },
+        .Mobile => WebSurfaceDescriptor { width: 390, height: 844, title: "${site_title} — Mobile 390px", reduced_motion: true },
+    }
+}
+
+priv fn css_var(name: str) -> str {
+    "var(${pulpcms.design.pulp_var(name)})"
+}
+
+/// Builds the complete Operator Web UI stylesheet from resolved PulpCMS design tokens.
+pub fn operator_stylesheet(tokens: pulpcms.design.TokenSet) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(pulpcms.design.tokens_to_css(tokens))
+    let bg = css_var("bg")
+    let surf = css_var("surface")
+    let surf_alt = css_var("surface-alt")
+    let ink = css_var("text")
+    let muted = css_var("text-muted")
+    let accent = css_var("accent")
+    let accent_ink = css_var("accent-ink")
+    let border = css_var("border")
+    let body_font = css_var("font-body")
+    let head_font = css_var("font-heading")
+    let mono_font = css_var("font-mono")
+    out.push_line("*, *::before, *::after { box-sizing: border-box; }")
+    out.push_line("body { margin: 0; background: ${bg}; color: ${ink}; font-family: ${body_font}; line-height: 1.5; }")
+    out.push_line("h1, h2, h3 { font-family: ${head_font}; margin: 0 0 0.5rem; }")
+    out.push_line("code, textarea { font-family: ${mono_font}; }")
+    out.push_line(".pulp-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.75rem 1.25rem; background: ${surf}; border-bottom: 1px solid ${border}; }")
+    out.push_line(".pulp-nav { display: flex; flex-wrap: wrap; gap: 0.5rem; }")
+    out.push_line(".pulp-nav a, .pulp-vp-link { text-decoration: none; padding: 0.4rem 0.75rem; border-radius: 6px; border: 1px solid ${border}; color: ${ink}; background: ${bg}; font-size: 0.9rem; }")
+    out.push_line(".pulp-nav a[aria-current=\"page\"], .pulp-vp-link[aria-current=\"true\"] { background: ${accent}; color: ${accent_ink}; border-color: ${accent}; }")
+    out.push_line(".pulp-main { max-width: 1520px; margin: 0 auto; padding: 1.25rem; display: grid; gap: 1.25rem; }")
+    out.push_line(".pulp-panel { background: ${surf}; border: 1px solid ${border}; border-radius: 10px; padding: 1.25rem; }")
+    out.push_line(".pulp-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 1rem; }")
+    out.push_line(".pulp-preview-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 1rem; align-items: start; }")
+    out.push_line(".pulp-page-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.35rem; }")
+    out.push_line(".pulp-page-list a { display: block; padding: 0.35rem 0.6rem; border-radius: 6px; color: ${ink}; text-decoration: none; border: 1px solid transparent; }")
+    out.push_line(".pulp-page-list a[aria-current=\"page\"] { background: ${surf_alt}; border-color: ${border}; font-weight: 600; }")
+    out.push_line(".pulp-frame-wrap { overflow-x: auto; display: flex; justify-content: center; padding: 1rem; background: ${surf_alt}; border: 1px solid ${border}; border-radius: 8px; }")
+    out.push_line(".pulp-preview-frame { border: 1px solid ${border}; border-radius: 8px; background: #ffffff; max-width: 100%; }")
+    out.push_line(".pulp-preview-desktop { width: 1440px; min-height: 900px; }")
+    out.push_line(".pulp-preview-mobile { width: 390px; min-height: 844px; }")
+    out.push_line(".pulp-score-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.9rem; margin: 1rem 0; }")
+    out.push_line(".pulp-card { background: ${bg}; border: 1px solid ${border}; border-radius: 8px; padding: 0.9rem; }")
+    out.push_line(".pulp-card-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }")
+    out.push_line(".pulp-metric { font-size: 1.75rem; font-weight: 700; margin: 0.35rem 0; }")
+    out.push_line(".pulp-detail { color: ${muted}; font-size: 0.85rem; margin: 0.25rem 0; }")
+    out.push_line(".pulp-badge { display: inline-block; padding: 0.15rem 0.45rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600; background: ${surf_alt}; color: ${ink}; border: 1px solid ${border}; }")
+    out.push_line(".pulp-badge-pass { background: #dcfce7; color: #166534; border-color: #86efac; }")
+    out.push_line(".pulp-badge-fail, .pulp-badge-error { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }")
+    out.push_line(".pulp-badge-warning { background: #fef3c7; color: #92400e; border-color: #fcd34d; }")
+    out.push_line(".pulp-cwv-row { display: flex; flex-wrap: wrap; gap: 1.25rem; margin: 1rem 0; padding: 0.75rem; background: ${bg}; border: 1px solid ${border}; border-radius: 8px; }")
+    out.push_line(".pulp-cwv-row dt { font-size: 0.75rem; color: ${muted}; } .pulp-cwv-row dd { margin: 0; font-weight: 600; }")
+    out.push_line(".pulp-table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; font-size: 0.88rem; }")
+    out.push_line(".pulp-table th, .pulp-table td { text-align: left; padding: 0.5rem; border-bottom: 1px solid ${border}; vertical-align: top; }")
+    out.push_line(".pulp-hotspot-prose { background: ${bg}; border: 1px solid ${border}; border-radius: 8px; padding: 1rem; white-space: pre-wrap; margin: 0.75rem 0; }")
+    out.push_line(".pulp-slop-hotspot { background: #fef08a; color: #422006; padding: 0.05rem 0.2rem; border-radius: 4px; border-bottom: 2px solid #ca8a04; }")
+    out.push_line(".pulp-asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1rem; }")
+    out.push_line(".pulp-asset-card { margin: 0; background: ${bg}; border: 1px solid ${border}; border-radius: 8px; overflow: hidden; }")
+    out.push_line(".pulp-asset-media { display: block; width: 100%; height: 150px; object-fit: cover; background: ${surf_alt}; }")
+    out.push_line(".pulp-asset-card figcaption { padding: 0.6rem; }")
+    out.push_line(".pulp-form { display: grid; gap: 0.6rem; }")
+    out.push_line(".pulp-form input[type=\"text\"], .pulp-form textarea { width: 100%; padding: 0.6rem; border-radius: 6px; border: 1px solid ${border}; background: ${bg}; color: ${ink}; font-size: 0.9rem; }")
+    out.push_line(".pulp-decision-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-top: 1rem; }")
+    out.push_line(".pulp-btn { padding: 0.55rem 1rem; border-radius: 6px; border: 1px solid ${border}; font-weight: 600; cursor: pointer; }")
+    out.push_line(".pulp-btn-primary { background: ${accent}; color: ${accent_ink}; border-color: ${accent}; }")
+    out.push_line(".pulp-btn-danger { background: #991b1b; color: #ffffff; border-color: #991b1b; }")
+    out.push_line(".pulp-btn:disabled { opacity: 0.5; cursor: not-allowed; }")
+    out.push_line(".pulp-flash { padding: 0.7rem 1rem; border-radius: 8px; border: 1px solid ${border}; background: ${surf}; }")
+    out.push_line(".pulp-flash-error, .pulp-alert { background: #fee2e2; color: #991b1b; border-color: #fca5a5; padding: 0.6rem 0.85rem; border-radius: 6px; }")
+    out.push_line(".pulp-comments { list-style: none; padding: 0; display: grid; gap: 0.6rem; }")
+    out.push_line(".pulp-comments li { background: ${bg}; border: 1px solid ${border}; border-radius: 8px; padding: 0.65rem; }")
+    out.push_line(".pulp-footer { padding: 1rem 1.25rem; color: ${muted}; font-size: 0.82rem; border-top: 1px solid ${border}; }")
+    out.push_line(":focus-visible { outline: 2px solid ${accent}; outline-offset: 2px; }")
+    out.push_line("@media (max-width: 900px) { .pulp-preview-layout { grid-template-columns: 1fr; } }")
+    out.finish()
+}
+
+priv fn tab_href(tab: str, vp: str, slug: str) -> str {
+    "/?tab=${escape_attr(tab)}&amp;viewport=${escape_attr(vp)}&amp;slug=${escape_attr(slug)}"
+}
+
+/// Renders the sandboxed live preview workspace with Desktop 1440px and Mobile 390px viewports.
+pub fn render_preview_panel(vm: OperatorViewModel) -> str {
+    let vp_key = match vm.viewport { .Desktop => "desktop", .Mobile => "mobile" }
+    let surface = viewport_surface(vm.viewport, vm.site_title)
+    let desk_cur = if vm.viewport == ViewportMode.Desktop { "true" } else { "false" }
+    let mob_cur = if vm.viewport == ViewportMode.Mobile { "true" } else { "false" }
+    let frame_cls = if vm.viewport == ViewportMode.Desktop { "pulp-preview-frame pulp-preview-desktop" } else { "pulp-preview-frame pulp-preview-mobile" }
+    let out = std.text.Builder.new()
+    out.push_line("<section class=\"pulp-panel\" aria-labelledby=\"preview-title\">")
+    out.push_line("  <div class=\"pulp-preview-toolbar\">")
+    out.push_line("    <h2 id=\"preview-title\">Live Preview (${surface.width}px × ${surface.height}px)</h2>")
+    out.push_line("    <div class=\"pulp-vp-switch\" role=\"group\" aria-label=\"Preview viewport\">")
+    out.push_line("      <a class=\"pulp-vp-link\" href=\"${tab_href("preview", "desktop", vm.active_slug)}\" aria-current=\"${desk_cur}\">Desktop (1440px)</a>")
+    out.push_line("      <a class=\"pulp-vp-link\" href=\"${tab_href("preview", "mobile", vm.active_slug)}\" aria-current=\"${mob_cur}\">Mobile (390px)</a>")
+    out.push_line("    </div>")
+    out.push_line("  </div>")
+    out.push_line("  <div class=\"pulp-preview-layout\">")
+    out.push_line("    <aside aria-label=\"Site pages\"><ul class=\"pulp-page-list\">")
+    for slug in vm.page_slugs {
+        let cur = if slug == vm.active_slug { " aria-current=\"page\"" } else { "" }
+        out.push_line("      <li><a href=\"${tab_href("preview", vp_key, slug)}\"${cur}>/${escape_attr(slug)}</a></li>")
+    }
+    out.push_line("    </ul></aside>")
+    out.push_line("    <div class=\"pulp-frame-wrap\">")
+    out.push_line("      <iframe class=\"${frame_cls}\" title=\"${escape_attr(surface.title)}\" sandbox=\"allow-same-origin\" width=\"${surface.width}\" height=\"${surface.height}\" src=\"${escape_attr(vm.preview_url)}\"></iframe>")
+    out.push_line("    </div>")
+    out.push_line("  </div>")
+    out.push_line("</section>")
+    out.finish()
+}
+
+priv fn push_nav_link(mut out: std.text.Builder, key: str, label: str, active: bool, vp_key: str, slug: str) {
+    let cur = if active { " aria-current=\"page\"" } else { "" }
+    out.push_line("      <a href=\"${tab_href(key, vp_key, slug)}\"${cur}>${escape_attr(label)}</a>")
+}
+
+/// Renders the complete semantic HTML5 Operator & Approval Web UI page.
+pub fn render_operator_page(vm: OperatorViewModel, tokens: pulpcms.design.TokenSet) -> str {
+    let vp_key = match vm.viewport { .Desktop => "desktop", .Mobile => "mobile" }
+    let surface = viewport_surface(vm.viewport, vm.site_title)
+    let overall_ok = vm.summary.passed
+    let overall_badge = if overall_ok { "GATES PASS" } else { "GATES BLOCKED" }
+    let overall_tone = if overall_ok { "pass" } else { "fail" }
+    let out = std.text.Builder.new()
+    out.push_line("<!doctype html>")
+    out.push_line("<html lang=\"en-AU\">")
+    out.push_line("<head>")
+    out.push_line("  <meta charset=\"utf-8\" />")
+    out.push_line("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />")
+    out.push_line("  <title>${escape_attr(vm.site_title)} — PulpCMS Operator UI</title>")
+    out.push_line("  <style>")
+    out.push_str(operator_stylesheet(tokens))
+    out.push_line("  </style>")
+    out.push_line("</head>")
+    out.push_line("<body>")
+    out.push_line("  <header class=\"pulp-topbar\">")
+    out.push_line("    <div><h1>${escape_attr(vm.site_title)}</h1><p class=\"pulp-detail\">Site <code>${escape_attr(vm.site_id)}</code> · <span class=\"pulp-badge pulp-badge-${overall_tone}\">${overall_badge}</span></p></div>")
+    out.push_line("    <nav class=\"pulp-nav\" aria-label=\"Operator navigation\">")
+    push_nav_link(mut out, "preview", "Preview", vm.active_tab == OperatorTab.Preview, vp_key, vm.active_slug)
+    push_nav_link(mut out, "scorecards", "Scorecards", vm.active_tab == OperatorTab.Scorecards, vp_key, vm.active_slug)
+    push_nav_link(mut out, "assets", "Assets", vm.active_tab == OperatorTab.Assets, vp_key, vm.active_slug)
+    push_nav_link(mut out, "edit", "Edit", vm.active_tab == OperatorTab.Edit, vp_key, vm.active_slug)
+    push_nav_link(mut out, "release", "Release", vm.active_tab == OperatorTab.Release, vp_key, vm.active_slug)
+    out.push_line("    </nav>")
+    out.push_line("  </header>")
+    out.push_line("  <main class=\"pulp-main\">")
+    if !vm.flash.is_empty() {
+        let role = if vm.flash_is_error { "alert" } else { "status" }
+        let cls = if vm.flash_is_error { "pulp-flash pulp-flash-error" } else { "pulp-flash" }
+        out.push_line("    <div class=\"${cls}\" role=\"${role}\">${escape_attr(vm.flash)}</div>")
+    }
+    match vm.active_tab {
+        .Preview => out.push_str(render_preview_panel(vm)),
+        .Scorecards => {
+            out.push_str(render_scorecard_panel(vm.summary, vm.gates))
+            out.push_str(render_slop_hotspot_panel(vm.rendered_prose, vm.summary.slop))
+        }
+        .Assets => out.push_str(render_asset_gallery(vm.site_id, vm.assets)),
+        .Edit => out.push_str(render_quick_edit_panel(vm)),
+        .Release => out.push_str(render_release_panel(vm)),
+    }
+    out.push_line("  </main>")
+    out.push_line("  <footer class=\"pulp-footer\">PulpCMS ${pulpcms.version()} Operator Web UI · Surface ${surface.width}×${surface.height} · Zero runtime JavaScript</footer>")
+    out.push_line("</body>")
+    out.push_line("</html>")
+    out.finish()
+}
+
+/// Renders an escaped HTML error document for HTTP error responses.
+pub fn render_error_page(status: u16, title: str, message: str, tokens: pulpcms.design.TokenSet) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("<!doctype html>")
+    out.push_line("<html lang=\"en-AU\"><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />")
+    out.push_line("<title>${status} ${escape_attr(title)} — PulpCMS</title><style>")
+    out.push_str(operator_stylesheet(tokens))
+    out.push_line("</style></head><body><main class=\"pulp-main\"><section class=\"pulp-panel\">")
+    out.push_line("<h1>${status} ${escape_attr(title)}</h1><p>${escape_attr(message)}</p>")
+    out.push_line("<p><a class=\"pulp-vp-link\" href=\"/\">Return to Operator UI</a></p>")
+    out.push_line("</section></main></body></html>")
+    out.finish()
+}

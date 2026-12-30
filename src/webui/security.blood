@@ -1,0 +1,329 @@
+namespace pulpcms.webui
+
+/// Maximum HTTP request body accepted by `pulpcms serve` (256 KiB).
+pub const MAX_BODY_BYTES: u64 = 262144
+
+/// Maximum length of a single release feedback comment in UTF-8 bytes.
+pub const MAX_COMMENT_BYTES: u64 = 2048
+
+/// Structured fail-closed errors returned by the Operator Web UI server and security layer.
+@derive(Eq, Show)
+pub enum WebUiError {
+    UnsafePath { path: str },
+    SymlinkRefused { path: str },
+    InvalidInput { field: str, message: str },
+    BadRequest { message: str },
+    Forbidden { message: str },
+    NotFound { path: str },
+    Conflict { message: str },
+    PayloadTooLarge { bytes: u64, max: u64 },
+    SerialiseError { message: str },
+    IoError { path: str, message: str },
+}
+
+/// Parsed HTTP/1.1 request passed to the pure Operator Web UI router.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    method: str,
+    target: str,
+    path: str,
+    query: Map<str, str>,
+    headers: Map<str, str>,
+    body: str,
+}
+
+/// Serialisable HTTP/1.1 response emitted by the Operator Web UI router.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    status: u16,
+    reason: str,
+    content_type: str,
+    headers: Vec<(str, str)>,
+    body_bytes: Vec<u8>,
+}
+
+/// Escapes text for safe embedding inside HTML elements and quoted attributes.
+pub fn escape_attr(text: str) -> str {
+    pulpcms.content.escape_html(text)
+}
+
+/// Converts a UTF-8 string into an owned byte vector.
+pub fn str_to_bytes(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+/// Returns true when `host` resolves strictly to the local loopback interface.
+pub fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(std.text.trim(host))
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Rejects absolute paths, traversal segments, backslashes, and NUL bytes.
+pub fn require_safe_ui_path(path: str) fails { WebUiError } {
+    if !pulpcms.content.is_safe_rel_path(path) {
+        fail .UnsafePath { path: path.clone() }
+    }
+}
+
+priv fn map_media_err(err: pulpcms.media.MediaError) -> WebUiError {
+    match err {
+        .UnsafePath { path } => .UnsafePath { path: path.clone() },
+        .SymlinkRefused { path } => .SymlinkRefused { path: path.clone() },
+        other => .IoError { path: "", message: "${other}" },
+    }
+}
+
+/// Verifies every prefix and leaf segment is symlink-free; returns whether the target exists.
+pub fn ensure_no_symlink_chain(path: str) -> bool needs { std.sys.Fs } fails { WebUiError } {
+    try { pulpcms.media.ensure_no_symlink_chain(path)? } catch { e => fail map_media_err(e) }
+}
+
+/// Writes UTF-8 text to `path` after verifying no parent or leaf segment is a symlink.
+pub fn write_safe_ui_text(path: str, body: str) needs { std.sys.Fs } fails { WebUiError } {
+    try { pulpcms.media.write_safe_text(path, body)? } catch { e => fail map_media_err(e) }
+}
+
+/// Reads raw bytes from `root/rel` after enforcing safe relative path and symlink checks.
+pub fn read_safe_ui_bytes(root: str, rel: str) -> Vec<u8> needs { std.sys.Fs } fails { WebUiError } {
+    require_safe_ui_path(root)?
+    require_safe_ui_path(rel)?
+    let full = pulpcms.media.join_media_path(root, rel)
+    if !ensure_no_symlink_chain(full)? { fail .NotFound { path: rel.clone() } }
+    try { std.sys.Fs.read(full)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound { path: rel.clone() }
+        std.sys.IoError { .. } => fail .IoError { path: full, message: "failed to read file" }
+    }
+}
+
+/// Reads UTF-8 text from `root/rel` after enforcing safe relative path and symlink checks.
+pub fn read_safe_ui_text(root: str, rel: str) -> str needs { std.sys.Fs } fails { WebUiError } {
+    require_safe_ui_path(root)?
+    require_safe_ui_path(rel)?
+    let full = pulpcms.media.join_media_path(root, rel)
+    if !ensure_no_symlink_chain(full)? { fail .NotFound { path: rel.clone() } }
+    try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound { path: rel.clone() }
+        std.sys.IoError { .. } => fail .IoError { path: full, message: "failed to read text file" }
+        std.Malformed { .. } => fail .SerialiseError { message: "invalid UTF-8 in '${rel}'" }
+    }
+}
+
+/// Constant-time equality comparison for CSRF tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let diff: u8 = if a.len() == b.len() { 0 } else { 1 }
+    let limit = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..limit { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
+}
+
+priv fn decode_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+/// Encodes raw bytes as lowercase hexadecimal text.
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.text.Builder.new()
+    for b in data { out.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    out.finish()
+}
+
+/// Generates a 128-bit hexadecimal CSRF token using the platform CSPRNG.
+pub fn generate_csrf_token() -> str needs { std.sys.Random } fails { WebUiError } {
+    let raw = try { std.sys.Random.bytes(16)? } catch {
+        _ => fail .IoError { path: "rng", message: "failed to read random bytes for CSRF token" }
+    }
+    bytes_to_hex(raw)
+}
+
+/// Enforces presence and constant-time match of the session CSRF token.
+pub fn require_csrf(expected: str, provided: str) fails { WebUiError } {
+    if expected.is_empty() || provided.is_empty() || !constant_time_eq(expected, provided) {
+        fail .Forbidden { message: "invalid or missing CSRF token" }
+    }
+}
+
+/// Enforces that the `Host` header matches a loopback hostname on the bound port (blocks DNS rebinding).
+pub fn require_allowed_host(host_header: str, port: u16) fails { WebUiError } {
+    let h = std.text.ascii_lower_str(std.text.trim(host_header))
+    if h != "127.0.0.1:${port}" && h != "localhost:${port}" && h != "[::1]:${port}" {
+        fail .Forbidden { message: "non-loopback or unexpected Host header refused" }
+    }
+}
+
+/// Enforces that any present `Origin` header matches the local loopback server origin.
+pub fn require_same_origin(origin: str, allowed_host: str, port: u16) fails { WebUiError } {
+    let trimmed = std.text.ascii_lower_str(std.text.trim(origin))
+    if trimmed.is_empty() { return () }
+    let h = std.text.ascii_lower_str(std.text.trim(allowed_host))
+    if trimmed != "http://${h}:${port}" && trimmed != "http://localhost:${port}" && trimmed != "http://127.0.0.1:${port}" {
+        fail .Forbidden { message: "cross-origin request refused" }
+    }
+}
+
+/// Decodes a single `application/x-www-form-urlencoded` token (`+` -> space, `%XX` -> byte).
+pub fn percent_decode(raw: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 43 { buf.push_byte(32); i = i + 1; continue }
+        if b == 37 && i + 2 < raw.len() {
+            match (decode_hex_nibble(raw.byte(i + 1)), decode_hex_nibble(raw.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => { buf.push_byte((hi << 4) | lo); i = i + 3; continue }
+                _ => (),
+            }
+        }
+        buf.push_byte(b)
+        i = i + 1
+    }
+    try { buf.to_str()? } catch { _ => raw.clone() }
+}
+
+/// Parses an `application/x-www-form-urlencoded` body or query string into key/value pairs.
+pub fn parse_form_urlencoded(raw: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let t = std.text.trim(raw)
+    if t.is_empty() { return out }
+    for pair in std.text.split(t, "&") {
+        if pair.is_empty() { continue }
+        let eq = std.text.find_byte_in(pair, 0, pair.len(), 61)
+        let key = percent_decode(pulpcms.gate.slice_str(pair, 0, eq))
+        let val = if eq < pair.len() { percent_decode(pulpcms.gate.slice_str(pair, eq + 1, pair.len())) } else { "" }
+        if !key.is_empty() { let _ = out.insert(key, val) }
+    }
+    out
+}
+
+/// Strict allow-list mapping static preview/gallery extensions to safe MIME types.
+pub fn content_type_for_asset(rel_path: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(rel_path)
+    if low.ends_with(".png") { return .Some("image/png") }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return .Some("image/jpeg") }
+    if low.ends_with(".webp") { return .Some("image/webp") }
+    if low.ends_with(".avif") { return .Some("image/avif") }
+    if low.ends_with(".svg") { return .Some("image/svg+xml") }
+    if low.ends_with(".gif") { return .Some("image/gif") }
+    if low.ends_with(".ico") { return .Some("image/x-icon") }
+    if low.ends_with(".mp4") { return .Some("video/mp4") }
+    if low.ends_with(".webm") { return .Some("video/webm") }
+    if low.ends_with(".vtt") { return .Some("text/vtt; charset=utf-8") }
+    if low.ends_with(".css") { return .Some("text/css; charset=utf-8") }
+    if low.ends_with(".html") { return .Some("text/html; charset=utf-8") }
+    if low.ends_with(".xml") { return .Some("application/xml; charset=utf-8") }
+    if low.ends_with(".json") { return .Some("application/json; charset=utf-8") }
+    if low.ends_with(".txt") { return .Some("text/plain; charset=utf-8") }
+    .None
+}
+
+/// Returns strict security headers for the operator UI shell or sandboxed live-preview frame.
+pub fn security_headers(is_preview: bool) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let frame_anc = if is_preview { "'self'" } else { "'none'" }
+    let xfo = if is_preview { "SAMEORIGIN" } else { "DENY" }
+    let csp = "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors ${frame_anc}"
+    out.push(("Content-Security-Policy", csp))
+    out.push(("X-Content-Type-Options", "nosniff"))
+    out.push(("Referrer-Policy", "no-referrer"))
+    out.push(("X-Frame-Options", xfo))
+    out.push(("Cache-Control", "no-store"))
+    out.push(("Permissions-Policy", "camera=(), microphone=(), geolocation=()"))
+    out
+}
+
+/// Validates and trims an operator release feedback comment, refusing unsafe control bytes.
+pub fn sanitise_comment(raw: str) -> str fails { WebUiError } {
+    if raw.len() > MAX_COMMENT_BYTES { fail .PayloadTooLarge { bytes: raw.len(), max: MAX_COMMENT_BYTES } }
+    let out = std.text.Builder.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 13 { continue }
+        if (b < 32 && b != 10 && b != 9) || b == 127 {
+            fail .InvalidInput { field: "note", message: "control byte refused in feedback comment" }
+        }
+        out.push_byte(b)
+    }
+    std.text.trim(out.finish())
+}
+
+/// Validates a short single-line operator field (e.g. actor name or slug) without control bytes.
+pub fn require_clean_field(field: str, raw: str, max_len: u64) -> str fails { WebUiError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() || trimmed.len() > max_len || pulpcms.release.has_control_byte(trimmed) {
+        fail .InvalidInput { field: field.clone(), message: "must be non-empty single-line text" }
+    }
+    trimmed
+}
+
+/// Converts a raw `page_slug` into a safe built HTML relative path.
+pub fn preview_output_rel_path(slug: str) -> str fails { WebUiError } {
+    let trimmed = std.text.trim(slug)
+    if trimmed.is_empty() || trimmed == "index" || trimmed == "/" { return "index.html" }
+    let clean = try { std.text.strip_prefix(trimmed, "/")? } catch { _ => trimmed }
+    require_safe_ui_path(clean)?
+    pulpcms.build.page_output_path(clean)
+}
+
+priv fn find_header_end(raw: str) -> Option<(u64, u64)> {
+    let crlf = pulpcms.gate.find_substr(raw, "\r\n\r\n", 0)
+    if crlf < raw.len() { return .Some((crlf, crlf + 4)) }
+    let lf = pulpcms.gate.find_substr(raw, "\n\n", 0)
+    if lf < raw.len() { return .Some((lf, lf + 2)) }
+    .None
+}
+
+/// Parses a raw HTTP/1.1 request strictly, enforcing `MAX_BODY_BYTES` and rejecting malformed lines.
+pub fn parse_http_request(raw: str) -> HttpRequest fails { WebUiError } {
+    let .Some((hdr_end, body_start)) = find_header_end(raw) else {
+        fail .BadRequest { message: "unterminated HTTP headers" }
+    }
+    let lines = std.text.lines(pulpcms.gate.slice_str(raw, 0, hdr_end))
+    if lines.is_empty() { fail .BadRequest { message: "empty request line" } }
+    let first_parts = std.text.split(std.text.trim(lines[0]), " ")
+    if first_parts.len() < 2 || first_parts.len() > 3 {
+        fail .BadRequest { message: "malformed HTTP request line" }
+    }
+    let method = std.text.ascii_upper_str(std.text.trim(first_parts[0]))
+    let target = std.text.trim(first_parts[1])
+    if method.is_empty() || !target.starts_with("/") {
+        fail .BadRequest { message: "invalid HTTP method or target" }
+    }
+    let qpos = std.text.find_byte_in(target, 0, target.len(), 63)
+    let path = pulpcms.gate.slice_str(target, 0, qpos)
+    let query_raw = if qpos < target.len() { pulpcms.gate.slice_str(target, qpos + 1, target.len()) } else { "" }
+    let headers = Map.new<str, str>()
+    let idx: u64 = 1
+    while idx < lines.len() {
+        let line = std.text.trim(lines[idx])
+        if !line.is_empty() {
+            let colon = std.text.find_byte_in(line, 0, line.len(), 58)
+            if colon >= line.len() { fail .BadRequest { message: "malformed HTTP header" } }
+            let k = std.text.ascii_lower_str(std.text.trim(pulpcms.gate.slice_str(line, 0, colon)))
+            let _ = headers.insert(k, std.text.trim(pulpcms.gate.slice_str(line, colon + 1, line.len())))
+        }
+        idx = idx + 1
+    }
+    let body = pulpcms.gate.slice_str(raw, body_start, raw.len())
+    if body.len() > MAX_BODY_BYTES { fail .PayloadTooLarge { bytes: body.len(), max: MAX_BODY_BYTES } }
+    HttpRequest { method, target, path, query: parse_form_urlencoded(query_raw), headers, body }
+}
+
+/// Serialises an `HttpResponse` deterministically as HTTP/1.1 wire bytes.
+pub fn format_http_response(resp: HttpResponse) -> Vec<u8> {
+    let head = std.text.Builder.new()
+    head.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\n")
+    head.push_str("Content-Type: ${resp.content_type}\r\n")
+    head.push_str("Content-Length: ${resp.body_bytes.len()}\r\nConnection: close\r\n")
+    for pair in resp.headers {
+        let (k, v) = pair
+        head.push_str("${k}: ${v}\r\n")
+    }
+    head.push_str("\r\n")
+    let out = str_to_bytes(head.finish())
+    for b in resp.body_bytes { out.push(b) }
+    out
+}

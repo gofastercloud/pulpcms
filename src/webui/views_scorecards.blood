@@ -1,0 +1,304 @@
+namespace pulpcms.webui
+
+/// Live preview viewport preset corresponding to desktop (1440px) or mobile (390px) framing.
+@derive(Copy, Eq, Show)
+pub enum ViewportMode { Desktop, Mobile }
+
+/// Active panel selected in the Operator & Approval Web UI navigation.
+@derive(Copy, Eq, Show)
+pub enum OperatorTab { Preview, Scorecards, Assets, Edit, Release }
+
+/// Read-only asset metadata row rendered in the Operator Web UI asset gallery.
+@derive(Eq, Show)
+pub struct AssetSummary {
+    slug: str,
+    path: str,
+    format: str,
+    bytes: u64,
+    width: u64 = 0,
+    height: u64 = 0,
+    alt: str = "",
+    sha12: str = "",
+    is_video: bool = false,
+}
+
+/// Operator feedback comment recorded during release approval or rejection.
+@derive(Eq, Show)
+pub struct ReleaseComment {
+    author: str,
+    note: str,
+    status: str,
+    created_at: str,
+}
+
+/// Complete immutable view model fed into the pure Blood Operator Web UI renderers.
+@derive(Eq, Show)
+pub struct OperatorViewModel {
+    site_id: str,
+    site_title: str,
+    active_tab: OperatorTab,
+    viewport: ViewportMode,
+    active_slug: str,
+    active_path: str,
+    page_slugs: Vec<str>,
+    preview_url: str,
+    raw_markdown: str,
+    rendered_prose: str,
+    summary: pulpcms.gate.SiteGateSummary,
+    gates: pulpcms.config.GatesConfig,
+    assets: Vec<AssetSummary>,
+    release: Option<pulpcms.release.ReleaseRecord>,
+    comments: Vec<ReleaseComment>,
+    csrf_token: str,
+    flash: str = "",
+    flash_is_error: bool = false,
+}
+
+/// Parses a `viewport` query parameter, defaulting safely to `.Desktop`.
+pub fn parse_viewport_mode(raw: str) -> ViewportMode {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "mobile" | "390" => .Mobile,
+        _ => .Desktop,
+    }
+}
+
+/// Parses a `tab` query parameter, defaulting safely to `.Preview`.
+pub fn parse_operator_tab(raw: str) -> OperatorTab {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "scorecards" | "gates" => .Scorecards,
+        "assets" | "media" => .Assets,
+        "edit" | "markdown" => .Edit,
+        "release" | "approval" => .Release,
+        _ => .Preview,
+    }
+}
+
+/// Renders a single metric card showing value, threshold hint, and pass/fail tone.
+priv fn push_metric_card(mut out: std.text.Builder, label: str, value: str, detail: str, ok: bool) {
+    let tone = if ok { "pass" } else { "fail" }
+    let badge = if ok { "PASS" } else { "FAIL" }
+    out.push_line("  <article class=\"pulp-card pulp-card-${tone}\">")
+    out.push_line("    <header class=\"pulp-card-head\"><h3>${escape_attr(label)}</h3><span class=\"pulp-badge pulp-badge-${tone}\">${badge}</span></header>")
+    out.push_line("    <p class=\"pulp-metric\">${escape_attr(value)}</p>")
+    out.push_line("    <p class=\"pulp-detail\">${escape_attr(detail)}</p>")
+    out.push_line("  </article>")
+}
+
+priv fn count_category_errors(report: pulpcms.gate.GateReport, a11y_mode: bool) -> u64 {
+    let count: u64 = 0
+    for f in report.findings {
+        if f.severity != pulpcms.gate.Severity.Error { continue }
+        if a11y_mode && (f.category == pulpcms.gate.GateCategory.A11y || f.category == pulpcms.gate.GateCategory.Contrast) {
+            count = count + 1
+        } else if !a11y_mode && f.category == pulpcms.gate.GateCategory.Seo {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn push_findings_table(mut out: std.text.Builder, findings: [pulpcms.gate.GateFinding]) {
+    if findings.is_empty() {
+        out.push_line("  <p class=\"pulp-empty\">Zero gate findings — site passes the hard quality floor.</p>")
+        return ()
+    }
+    out.push_line("  <table class=\"pulp-table\" aria-label=\"Quality gate findings\">")
+    out.push_line("    <thead><tr><th>Severity</th><th>Category</th><th>Rule</th><th>Path</th><th>Message</th></tr></thead>")
+    out.push_line("    <tbody>")
+    for f in findings {
+        let sev = match f.severity { .Error => "error", .Warning => "warning" }
+        let cat = match f.category {
+            .A11y => "a11y",
+            .Seo => "seo",
+            .Hygiene => "hygiene",
+            .Links => "links",
+            .Contrast => "contrast",
+            .Performance => "performance",
+        }
+        out.push_line("      <tr><td><span class=\"pulp-badge pulp-badge-${sev}\">${sev}</span></td><td>${cat}</td><td><code>${escape_attr(f.rule)}</code></td><td><code>${escape_attr(f.path)}</code></td><td>${escape_attr(f.message)}</td></tr>")
+    }
+    out.push_line("    </tbody>")
+    out.push_line("  </table>")
+}
+
+/// Renders the a11y, SEO, Lighthouse, CWV, and SlopTotal (avg & peak) scorecard panel.
+pub fn render_scorecard_panel(
+    summary: pulpcms.gate.SiteGateSummary,
+    gates: pulpcms.config.GatesConfig,
+) -> str {
+    let lh = summary.lighthouse
+    let slop = summary.slop
+    let a11y_errs = count_category_errors(summary.audit, true)
+    let seo_errs = count_category_errors(summary.audit, false)
+    let a11y_ok = !gates.a11y || a11y_errs == 0
+    let seo_ok = !gates.seo || seo_errs == 0
+    let lh_ok = lh.passed && lh.composite >= gates.lighthouse_min
+    let slop_avg_ok = slop.passed && slop.avg_score <= gates.slop_max
+    let slop_peak_ok = slop.peak_score <= gates.slop_max
+    let out = std.text.Builder.new()
+    out.push_line("<section class=\"pulp-panel\" aria-labelledby=\"scorecards-title\">")
+    out.push_line("  <h2 id=\"scorecards-title\">Quality Gate Scorecards</h2>")
+    out.push_line("  <div class=\"pulp-score-grid\">")
+    push_metric_card(mut out, "Accessibility", "${lh.accessibility}/100", "${a11y_errs} error(s) — WCAG contrast & semantics", a11y_ok)
+    push_metric_card(mut out, "SEO & Hygiene", "${lh.seo}/100", "${seo_errs} error(s) — meta, canonical & JSON-LD", seo_ok)
+    push_metric_card(mut out, "Lighthouse Composite", "${lh.composite}/100", "Min ${gates.lighthouse_min} | Perf ${lh.performance} · BP ${lh.best_practices}", lh_ok)
+    push_metric_card(mut out, "SlopTotal Average", "${slop.avg_score}", "Ceiling ${gates.slop_max} · ${slop.sentence_count} sentences", slop_avg_ok)
+    push_metric_card(mut out, "SlopTotal Peak", "${slop.peak_score}", "Ceiling ${gates.slop_max} · ${slop.hotspots.len()} hotspot(s)", slop_peak_ok)
+    out.push_line("  </div>")
+    out.push_line("  <dl class=\"pulp-cwv-row\">")
+    out.push_line("    <div><dt>LCP Estimate</dt><dd>${lh.cwv.lcp_ms} ms</dd></div>")
+    out.push_line("    <div><dt>CLS Estimate</dt><dd>${lh.cwv.cls_milli} / 1000</dd></div>")
+    out.push_line("    <div><dt>INP Estimate</dt><dd>${lh.cwv.inp_ms} ms</dd></div>")
+    out.push_line("    <div><dt>Total Payload</dt><dd>${lh.total_bytes} B</dd></div>")
+    out.push_line("    <div><dt>DOM Elements</dt><dd>${lh.dom_elements}</dd></div>")
+    out.push_line("  </dl>")
+    push_findings_table(mut out, summary.audit.findings)
+    out.push_line("</section>")
+    out.finish()
+}
+
+/// Renders prose with inline `<mark class="pulp-slop-hotspot">` spans and explainable hotspot breakdown.
+pub fn render_slop_hotspot_panel(prose: str, report: pulpcms.gate.SlopReport) -> str {
+    let page_report = pulpcms.gate.analyse_slop(prose, report.threshold)
+    let highlighted = pulpcms.gate.render_slop_highlights_html(prose, page_report)
+    let out = std.text.Builder.new()
+    out.push_line("<section class=\"pulp-panel\" aria-labelledby=\"hotspots-title\">")
+    out.push_line("  <h2 id=\"hotspots-title\">Inline Slop Hotspot Highlighting</h2>")
+    out.push_line("  <p class=\"pulp-detail\">Average: <strong>${report.avg_score}</strong> · Peak: <strong>${report.peak_score}</strong> · Threshold: <strong>${report.threshold}</strong> · Hotspots: <strong>${page_report.hotspots.len()}</strong></p>")
+    out.push_line("  <div class=\"pulp-hotspot-prose\">${highlighted}</div>")
+    if !page_report.hotspots.is_empty() {
+        out.push_line("  <table class=\"pulp-table\" aria-label=\"Detected slop hotspots\">")
+        out.push_line("    <thead><tr><th>Score</th><th>Reasons</th><th>Sentence</th></tr></thead>")
+        out.push_line("    <tbody>")
+        for span in page_report.hotspots {
+            let reason_buf = std.text.Builder.new()
+            let i: u64 = 0
+            while i < span.reasons.len() {
+                if i > 0 { reason_buf.push_str(", ") }
+                reason_buf.push_str(span.reasons[i])
+                i = i + 1
+            }
+            out.push_line("      <tr><td><strong>${span.score}</strong></td><td><code>${escape_attr(reason_buf.finish())}</code></td><td>${escape_attr(span.sentence)}</td></tr>")
+        }
+        out.push_line("    </tbody>")
+        out.push_line("  </table>")
+    }
+    out.push_line("</section>")
+    out.finish()
+}
+
+priv fn push_asset_card(mut out: std.text.Builder, a: AssetSummary) {
+    let safe_path = if pulpcms.content.is_safe_rel_path(a.path) { "/assets/${escape_attr(a.path)}" } else { "" }
+    let alt_ok = !std.text.trim(a.alt).is_empty()
+    let alt_badge = if alt_ok { "ALT OK" } else { "ALT MISSING" }
+    let alt_tone = if alt_ok { "pass" } else { "warning" }
+    let dims = if a.width > 0 && a.height > 0 { "${a.width}×${a.height}" } else { "auto" }
+    out.push_line("    <figure class=\"pulp-asset-card\">")
+    if !safe_path.is_empty() {
+        if a.is_video {
+            out.push_line("      <video class=\"pulp-asset-media\" controls preload=\"metadata\" src=\"${safe_path}\"></video>")
+        } else {
+            out.push_line("      <img class=\"pulp-asset-media\" src=\"${safe_path}\" alt=\"${escape_attr(a.alt)}\" loading=\"lazy\" />")
+        }
+    }
+    out.push_line("      <figcaption>")
+    out.push_line("        <strong>${escape_attr(a.slug)}</strong> <span class=\"pulp-badge pulp-badge-${alt_tone}\">${alt_badge}</span>")
+    out.push_line("        <p class=\"pulp-detail\">${escape_attr(a.format)} · ${dims} · ${a.bytes} B</p>")
+    if !a.sha12.is_empty() {
+        out.push_line("        <p class=\"pulp-detail\"><code>sha12:${escape_attr(a.sha12)}</code></p>")
+    }
+    out.push_line("      </figcaption>")
+    out.push_line("    </figure>")
+}
+
+/// Renders the repository asset gallery covering images, Cutaway videos, alt audits, and fingerprints.
+pub fn render_asset_gallery(site_id: str, assets: [AssetSummary]) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("<section class=\"pulp-panel\" aria-labelledby=\"gallery-title\">")
+    out.push_line("  <h2 id=\"gallery-title\">Asset Gallery (${escape_attr(site_id)})</h2>")
+    if assets.is_empty() {
+        out.push_line("  <p class=\"pulp-empty\">No assets registered for this site yet.</p>")
+    } else {
+        out.push_line("  <div class=\"pulp-asset-grid\">")
+        for asset in assets {
+            push_asset_card(mut out, asset)
+        }
+        out.push_line("  </div>")
+    }
+    out.push_line("</section>")
+    out.finish()
+}
+
+/// Renders the raw Markdown and frontmatter quick-edit form with CSRF protection.
+pub fn render_quick_edit_panel(vm: OperatorViewModel) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("<section class=\"pulp-panel\" aria-labelledby=\"edit-title\">")
+    out.push_line("  <h2 id=\"edit-title\">Raw Markdown &amp; Frontmatter Quick-Edit</h2>")
+    out.push_line("  <p class=\"pulp-detail\">Editing <code>${escape_attr(vm.active_path)}</code> · Frontmatter is validated fail-closed before writing to disk.</p>")
+    out.push_line("  <form class=\"pulp-form\" method=\"post\" action=\"/action/edit\">")
+    out.push_line("    <input type=\"hidden\" name=\"csrf_token\" value=\"${escape_attr(vm.csrf_token)}\" />")
+    out.push_line("    <input type=\"hidden\" name=\"site\" value=\"${escape_attr(vm.site_id)}\" />")
+    out.push_line("    <input type=\"hidden\" name=\"path\" value=\"${escape_attr(vm.active_path)}\" />")
+    out.push_line("    <input type=\"hidden\" name=\"slug\" value=\"${escape_attr(vm.active_slug)}\" />")
+    out.push_line("    <label for=\"pulp-md-source\">Markdown Source</label>")
+    out.push_line("    <textarea id=\"pulp-md-source\" name=\"content\" rows=\"20\" spellcheck=\"false\">${escape_attr(vm.raw_markdown)}</textarea>")
+    out.push_line("    <div class=\"pulp-actions\"><button class=\"pulp-btn pulp-btn-primary\" type=\"submit\">Validate &amp; Save</button></div>")
+    out.push_line("  </form>")
+    out.push_line("</section>")
+    out.finish()
+}
+
+priv fn push_release_form(mut out: std.text.Builder, vm: OperatorViewModel, approve: bool, blocked: bool) {
+    let action = if approve { "/action/approve" } else { "/action/reject" }
+    let btn_label = if approve { "Approve Release" } else { "Reject Release" }
+    let btn_class = if approve { "pulp-btn pulp-btn-primary" } else { "pulp-btn pulp-btn-danger" }
+    let disabled = if approve && blocked { " disabled" } else { "" }
+    let field_prefix = if approve { "approve" } else { "reject" }
+    out.push_line("    <form class=\"pulp-form pulp-decision-form\" method=\"post\" action=\"${action}\">")
+    out.push_line("      <input type=\"hidden\" name=\"csrf_token\" value=\"${escape_attr(vm.csrf_token)}\" />")
+    out.push_line("      <input type=\"hidden\" name=\"site\" value=\"${escape_attr(vm.site_id)}\" />")
+    out.push_line("      <input type=\"hidden\" name=\"slug\" value=\"${escape_attr(vm.active_slug)}\" />")
+    out.push_line("      <label for=\"${field_prefix}-by\">Operator</label>")
+    out.push_line("      <input id=\"${field_prefix}-by\" name=\"by\" type=\"text\" required maxlength=\"80\" placeholder=\"editor\" />")
+    out.push_line("      <label for=\"${field_prefix}-note\">Feedback Comment</label>")
+    out.push_line("      <textarea id=\"${field_prefix}-note\" name=\"note\" rows=\"3\" maxlength=\"2048\" placeholder=\"Optional rationale or requested revisions\"></textarea>")
+    out.push_line("      <button class=\"${btn_class}\" type=\"submit\"${disabled}>${btn_label}</button>")
+    out.push_line("    </form>")
+}
+
+/// Renders the Approve/Reject release flow, hard quality floor indicator, and feedback comment log.
+pub fn render_release_panel(vm: OperatorViewModel) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("<section class=\"pulp-panel\" aria-labelledby=\"release-title\">")
+    out.push_line("  <h2 id=\"release-title\">Release Approval &amp; Feedback</h2>")
+    match vm.release {
+        .None => out.push_line("  <p class=\"pulp-empty\">No release record selected. Pass <code>--release-id &lt;id&gt;</code> to enable approval actions.</p>"),
+        .Some(rec) => {
+            let tone = if rec.gate_passed { "pass" } else { "fail" }
+            out.push_line("  <div class=\"pulp-release-meta\">")
+            out.push_line("    <p>Release <code>${escape_attr(rec.release_id)}</code> · Mode <strong>${escape_attr(rec.mode)}</strong> · Target <strong>${escape_attr(rec.target)}</strong></p>")
+            out.push_line("    <p>Status: <span class=\"pulp-badge pulp-badge-${tone}\">${escape_attr(rec.status)}</span> · Lighthouse <strong>${rec.lighthouse_score}</strong> · SlopTotal <strong>${rec.slop_score}</strong></p>")
+            if !rec.gate_passed {
+                out.push_line("    <p class=\"pulp-alert\" role=\"alert\">Hard quality floor failed — approval is blocked in both Approval and YOLO modes.</p>")
+            }
+            if !rec.decided_by.is_empty() {
+                out.push_line("    <p class=\"pulp-detail\">Last decision by <strong>${escape_attr(rec.decided_by)}</strong>: ${escape_attr(rec.decision_note)}</p>")
+            }
+            out.push_line("  </div>")
+            out.push_line("  <div class=\"pulp-decision-grid\">")
+            push_release_form(mut out, vm, true, !rec.gate_passed)
+            push_release_form(mut out, vm, false, !rec.gate_passed)
+            out.push_line("  </div>")
+        }
+    }
+    if !vm.comments.is_empty() {
+        out.push_line("  <h3>Feedback History</h3>")
+        out.push_line("  <ul class=\"pulp-comments\">")
+        for c in vm.comments {
+            out.push_line("    <li><strong>${escape_attr(c.author)}</strong> <span class=\"pulp-badge\">${escape_attr(c.status)}</span> <span class=\"pulp-detail\">${escape_attr(c.created_at)}</span><p>${escape_attr(c.note)}</p></li>")
+        }
+        out.push_line("  </ul>")
+    }
+    out.push_line("</section>")
+    out.finish()
+}
