@@ -137,9 +137,39 @@ test "executes single-shot content specialist and persists JSON report on MemFs"
             let saved = std.sys.Fs.read_text("/work/site/.pulpcms/runs/content.json")?
             assert(saved.contains("\"specialist\": \"content\""))
             assert(saved.contains("\"passed\": true"))
+            assert(saved.contains("\"report_path\": \"/work/site/.pulpcms/runs/content.json\""))
             assert(saved.contains("\"verdict\":"))
         }
     }
+}
+
+test "executes gates on absolute output directory via RepoRootFs and persists report_path" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/work/built")
+        let _ = try { std.sys.Fs.make_dir_all("/work/built/dist")? } catch { _ => () }
+        let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Demo</title><meta name=\"description\" content=\"Deterministic static CMS demo page.\"></head><body><main><h1>Demo</h1><p>This release delivers deterministic static builds with clear structure.</p></main></body></html>"
+        let _ = try { std.sys.write_text("/work/built/dist/index.html", html)? } catch { _ => () }
+        provide { SiteCwdFs } {
+            let report = execute_single_shot(RunOptions {
+                specialist: "content",
+                repo: "/work/built",
+                threshold: 50,
+            })?
+            assert(report.gates_ran)
+            assert(report.target_path == "dist/index.html")
+            assert(report.report_path == "/work/built/.pulpcms/runs/content.json")
+            let saved = std.sys.Fs.read_text("/work/built/.pulpcms/runs/content.json")?
+            assert(saved.contains("\"gates_ran\": true"))
+            assert(saved.contains("\"report_path\": \"/work/built/.pulpcms/runs/content.json\""))
+        }
+    }
+}
+
+test "std.path.parent resolves expected directories for report writes" {
+    assert(try { std.path.parent("content.json")? } catch { _ => "?" } == "")
+    assert(try { std.path.parent("/content.json")? } catch { _ => "?" } == "/")
+    assert(try { std.path.parent("/work/site/.pulpcms/runs/content.json")? } catch { _ => "?" } == "/work/site/.pulpcms/runs")
+    assert(try { std.path.parent("/run///telltale.sock")? } catch { _ => "?" } == "/run")
 }
 
 test "dry-run avoids writing report file and failing rubric returns exit code 1" {

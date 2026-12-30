@@ -243,7 +243,7 @@ priv fn write_safe_repo_text(repo: str, rel_path: str, content: str) -> str need
     validate_rel_path(rel_path)?
     let full = join_path(repo, rel_path)
     let _ = check_chain(repo, rel_path)?
-    let parent = pulpcms.telemetry.parent_dir(full)
+    let parent = try { std.path.parent(full)? } catch { _ => "." }
     if !parent.is_empty() && parent != "." {
         try { std.sys.Fs.make_dir_all(parent)? } catch {
             std.sys.IoError { .. } => fail .IoError { path: parent, message: "failed to create report directory" }
@@ -340,9 +340,13 @@ pub fn execute_single_shot(opts: RunOptions) -> RunReport needs { std.sys.Fs } f
     let slop_peak: u64 = pulpcms.gate.analyse_slop(target_text, manifest.gates.slop_max).peak_score
     if pulpcms.content.is_safe_rel_path(site.output_dir) && check_chain(opts.repo, site.output_dir)? {
         let full_out = join_path(opts.repo, site.output_dir)
-        let summary = pulpcms.gate.evaluate_site_gates(
-            full_out, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, false,
-        )
+        let summary = if full_out.starts_with("/") {
+            provide { pulpcms.build.RepoRootFs(full_out) } {
+                pulpcms.gate.evaluate_site_gates(".", manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, false)
+            }
+        } else {
+            pulpcms.gate.evaluate_site_gates(full_out, manifest.gates, pulpcms.gate.BudgetConfig {}, opts.now_iso, false)
+        }
         gates_ran = true
         gates_passed = summary.passed
         slop_peak = summary.slop.peak_score
@@ -363,6 +367,8 @@ pub fn execute_single_shot(opts: RunOptions) -> RunReport needs { std.sys.Fs } f
     }
     if !opts.dry_run {
         let out_rel = if opts.out_path.is_empty() { "${RUN_STATE_DIR}/${slug}.json" } else { opts.out_path.clone() }
+        validate_rel_path(out_rel)?
+        report.report_path = join_path(opts.repo, out_rel)
         let saved = write_safe_repo_text(opts.repo, out_rel, report_to_json(report))?
         report.report_path = saved
     }
