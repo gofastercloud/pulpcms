@@ -1,0 +1,314 @@
+namespace pulpcms.telemetry
+
+priv fn make_stat(kind: std.sys.FileKind, mode: u16) -> std.sys.Stat {
+    std.sys.Stat {
+        kind,
+        len: 0u64,
+        modified: std.time.Timestamp { ns: 0 },
+        inode: 1u64,
+        mode,
+    }
+}
+
+priv fn fake_valid_stat(path: str) -> Result<std.sys.Stat, SkipReason> {
+    if path == "/run/telltale" || path == "." {
+        .Ok(make_stat(.Dir, 16832u16))
+    } else if path == "/run/telltale/telltale.sock" || path == "telltale.sock" {
+        .Ok(make_stat(.Other, 49536u16))
+    } else {
+        .Err(.SocketAbsent)
+    }
+}
+
+priv fn sample_metrics(gate_pass: bool) -> BuildTelemetry {
+    BuildTelemetry {
+        build_ms: 42u64,
+        pages_total: 12u64,
+        slop_peak: 17u64,
+        gate_pass,
+    }
+}
+
+priv fn req_to_text(req: [u8]) -> str {
+    try { std.text.from_utf8_slice(req)? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+priv layer SocketStatFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "/run/telltale" {
+            make_stat(.Dir, 16832u16)
+        } else if path == "/run/telltale/telltale.sock" {
+            make_stat(.Other, 49536u16)
+        } else {
+            fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+        }
+    }
+    ..
+}
+
+test "encodes form payload and HTTP POST /v1/ingest request deterministically" {
+    assert(percent_encode_form("pulpcms_build_ms") == "pulpcms_build_ms")
+    assert(percent_encode_form("a b+c&d=e/f") == "a%20b%2Bc%26d%3De%2Ff")
+
+    let body = encode_build_metrics_form(sample_metrics(true))
+    assert(body == "pulpcms_build_ms=42&pulpcms_pages_total=12&pulpcms_slop_peak=17&pulpcms_gate_pass=1")
+
+    let fail_body = encode_build_metrics_form(sample_metrics(false))
+    assert(fail_body == "pulpcms_build_ms=42&pulpcms_pages_total=12&pulpcms_slop_peak=17&pulpcms_gate_pass=0")
+
+    let filtered = encode_metrics_form([
+        MetricPoint { name: "bad name\r\n", value: 99u64 },
+        MetricPoint { name: "", value: 1u64 },
+        MetricPoint { name: "pulpcms_pages_total", value: 7u64 },
+    ])
+    assert(filtered == "pulpcms_pages_total=7")
+
+    let req_bytes = build_ingest_request(body)
+    let req_text = std.text.from_utf8_slice(req_bytes)?
+    assert(req_text.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+    assert(req_text.contains("Host: localhost\r\n"))
+    assert(req_text.contains("Content-Type: application/x-www-form-urlencoded\r\n"))
+    assert(req_text.contains("Content-Length: ${body.len()}\r\n"))
+    assert(req_text.contains("Connection: close\r\n\r\n${body}"))
+}
+
+test "validates socket paths and resolves config and TELLTALE_UDS safely" {
+    assert(is_safe_socket_path("/run/telltale/telltale.sock") == true)
+    assert(is_safe_socket_path("telltale.sock") == true)
+    assert(parent_dir("telltale.sock") == ".")
+    assert(parent_dir("/run/telltale/telltale.sock") == "/run/telltale")
+    assert(parent_dir("/telltale.sock") == "/")
+    assert(parent_dir("/run///telltale.sock") == "/run")
+
+    assert(is_safe_socket_path("") == false)
+    assert(is_safe_socket_path("/run/telltale/") == false)
+    assert(is_safe_socket_path("/run/../etc/telltale.sock") == false)
+    assert(is_safe_socket_path("run\\telltale.sock") == false)
+    assert(is_safe_socket_path("run\ntelltale.sock") == false)
+    assert(is_safe_socket_path("run\rtelltale.sock") == false)
+
+    let long_buf = std.bytes.Bytes.with_capacity(MAX_SOCKET_PATH_LEN + 1)
+    let i: u64 = 0
+    while i < MAX_SOCKET_PATH_LEN + 1 { long_buf.push_byte(97); i = i + 1 }
+    let too_long = long_buf.to_str()?
+    assert(is_safe_socket_path(too_long) == false)
+
+    provide { std.sys.Env.Test } {
+        let disabled = pulpcms.config.TelemetryConfig { enabled: false, socket_path: "/run/telltale/telltale.sock" }
+        assert(resolve_socket_path(disabled) == .None)
+
+        let empty_cfg = pulpcms.config.TelemetryConfig { enabled: true, socket_path: "   " }
+        assert(resolve_socket_path(empty_cfg) == .None)
+
+        std.sys.Env.TestControl.set("TELLTALE_UDS", "  /run/telltale/telltale.sock  ")
+        assert(resolve_socket_path(empty_cfg) == .Some("/run/telltale/telltale.sock"))
+
+        let explicit = pulpcms.config.TelemetryConfig { enabled: true, socket_path: "/custom/telltale.sock" }
+        assert(resolve_socket_path(explicit) == .Some("/custom/telltale.sock"))
+
+        std.sys.Env.TestControl.set("TELLTALE_UDS", "")
+        std.sys.Env.TestControl.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        assert(resolve_socket_path(empty_cfg) == .Some("/run/user/1000/telltale.sock"))
+    }
+}
+
+test "fails closed on mode zero non-socket entries symlinks and non-0700 parent directories" {
+    // mode == 0 MUST fail closed unconditionally with .SocketNotValid (never accepted as a socket).
+    assert(validate_socket_stat(make_stat(.Other, 0u16)) == .Some(.SocketNotValid))
+    assert(validate_socket_stat(make_stat(.File, 0u16)) == .Some(.SocketNotValid))
+    assert(validate_socket_stat(make_stat(.File, 33188u16)) == .Some(.SocketNotValid))
+    assert(validate_socket_stat(make_stat(.Dir, 16832u16)) == .Some(.SocketNotValid))
+    assert(validate_socket_stat(make_stat(.Other, 4480u16)) == .Some(.SocketNotValid))
+    assert(validate_socket_stat(make_stat(.File, 49536u16)) == .Some(.SocketNotValid))
+    assert(validate_socket_stat(make_stat(.Symlink, 40960u16)) == .Some(.UnsafePath))
+    assert(validate_socket_stat(make_stat(.Other, 49536u16)) == .None)
+    assert(validate_socket_stat(make_stat(.Other, 49600u16)) == .None)
+
+    assert(validate_parent_dir_stat(make_stat(.Dir, 16832u16)) == .None)
+    assert(validate_parent_dir_stat(make_stat(.Dir, 16877u16)) == .Some(.ParentNotPrivate))
+    assert(validate_parent_dir_stat(make_stat(.Dir, 16888u16)) == .Some(.ParentNotPrivate))
+    assert(validate_parent_dir_stat(make_stat(.Dir, 16895u16)) == .Some(.ParentNotPrivate))
+    assert(validate_parent_dir_stat(make_stat(.Dir, 0u16)) == .Some(.ParentNotPrivate))
+    assert(validate_parent_dir_stat(make_stat(.Symlink, 40960u16)) == .Some(.UnsafePath))
+    assert(validate_parent_dir_stat(make_stat(.File, 33152u16)) == .Some(.UnsafePath))
+}
+
+test "silent no-op on MemFs when socket is absent or lacks POSIX mode bits" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let called = false
+        let res_absent = emit_to_socket("run/telltale.sock", "pulpcms_build_ms=1", |_p: str, _b: [u8]| {
+            called = true
+            true
+        })
+        assert(res_absent == .Skipped { reason: .SocketAbsent })
+        assert(called == false)
+
+        std.sys.Fs.make_dir_all("run")?
+        std.sys.write_text("run/telltale.sock", "placeholder")?
+        let mem_stat = std.sys.Fs.lstat("run/telltale.sock")?
+        assert(mem_stat.mode == 0u16)
+        assert(validate_socket_stat(mem_stat) == .Some(.SocketNotValid))
+
+        let res_mem = emit_to_socket("run/telltale.sock", "pulpcms_build_ms=1", |_p: str, _b: [u8]| {
+            called = true
+            true
+        })
+        assert(res_mem == .Skipped { reason: .ParentNotPrivate })
+        assert(called == false)
+
+        let cfg = pulpcms.config.TelemetryConfig { enabled: true, socket_path: "run/telltale.sock" }
+        let res_build_mem = emit_build_telemetry(cfg, sample_metrics(true), |_p: str, _b: [u8]| {
+            called = true
+            true
+        })
+        assert(res_build_mem == .Skipped { reason: .ParentNotPrivate })
+        assert(called == false)
+    }
+}
+
+test "emits Sent through emit_to_socket_with and emit_build_telemetry_with when transport succeeds" {
+    provide { std.sys.Env.Test } {
+        let captured_path = ""
+        let captured_req = ""
+        let body = encode_build_metrics_form(sample_metrics(true))
+
+        let direct_outcome = emit_to_socket_with(
+            "/run/telltale/telltale.sock",
+            body,
+            |p: str| fake_valid_stat(p),
+            |p: str, req: [u8]| {
+                captured_path = p.clone()
+                captured_req = req_to_text(req)
+                true
+            },
+        )
+        assert(direct_outcome == .Sent)
+        assert(captured_path == "/run/telltale/telltale.sock")
+        assert(captured_req.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+        assert(captured_req.contains("pulpcms_build_ms=42"))
+        assert(captured_req.contains("pulpcms_pages_total=12"))
+        assert(captured_req.contains("pulpcms_slop_peak=17"))
+        assert(captured_req.contains("pulpcms_gate_pass=1"))
+
+        let cfg = pulpcms.config.TelemetryConfig { enabled: true, socket_path: "" }
+        let no_cfg = emit_build_telemetry_with(cfg, sample_metrics(true), |p: str| fake_valid_stat(p), |_p: str, _r: [u8]| true)
+        assert(no_cfg == .Skipped { reason: .NoSocketConfigured })
+
+        std.sys.Env.TestControl.set("TELLTALE_UDS", "/run/telltale/telltale.sock")
+        let env_outcome = emit_build_telemetry_with(
+            cfg,
+            sample_metrics(false),
+            |p: str| fake_valid_stat(p),
+            |_p: str, req: [u8]| {
+                captured_req = req_to_text(req)
+                true
+            },
+        )
+        assert(env_outcome == .Sent)
+        assert(captured_req.contains("pulpcms_gate_pass=0"))
+
+        let failed_tx = emit_build_telemetry_with(
+            cfg,
+            sample_metrics(true),
+            |p: str| fake_valid_stat(p),
+            |_p: str, _r: [u8]| false,
+        )
+        assert(failed_tx == .Skipped { reason: .TransportFailed })
+
+        let disabled_cfg = pulpcms.config.TelemetryConfig { enabled: false, socket_path: "/run/telltale/telltale.sock" }
+        let disabled_out = emit_build_telemetry_with(disabled_cfg, sample_metrics(true), |p: str| fake_valid_stat(p), |_p: str, _r: [u8]| true)
+        assert(disabled_out == .Skipped { reason: .Disabled })
+
+        let empty_body_out = emit_to_socket_with("/run/telltale/telltale.sock", "", |p: str| fake_valid_stat(p), |_p: str, _r: [u8]| true)
+        assert(empty_body_out == .Skipped { reason: .TransportFailed })
+
+        let zero_mode_out = emit_to_socket_with(
+            "/run/telltale/telltale.sock",
+            body,
+            |p: str| {
+                if p == "/run/telltale" { .Ok(make_stat(.Dir, 16832u16)) } else { .Ok(make_stat(.Other, 0u16)) }
+            },
+            |_p: str, _r: [u8]| true,
+        )
+        assert(zero_mode_out == .Skipped { reason: .SocketNotValid })
+
+        let symlink_parent_out = emit_to_socket_with(
+            "/run/telltale/telltale.sock",
+            body,
+            |p: str| {
+                if p == "/run/telltale" { .Ok(make_stat(.Symlink, 40960u16)) } else { .Ok(make_stat(.Other, 49536u16)) }
+            },
+            |_p: str, _r: [u8]| true,
+        )
+        assert(symlink_parent_out == .Skipped { reason: .UnsafePath })
+    }
+}
+
+test "emits Sent through emit_to_socket and emit_build_telemetry when transport succeeds" {
+    provide { std.sys.MemFs, SocketStatFs, std.sys.Env.Test } {
+        let captured_path = ""
+        let captured_req = ""
+        let body = encode_build_metrics_form(sample_metrics(true))
+
+        let direct_outcome = emit_to_socket(
+            "/run/telltale/telltale.sock",
+            body,
+            |p: str, req: [u8]| {
+                captured_path = p.clone()
+                captured_req = req_to_text(req)
+                true
+            },
+        )
+        assert(direct_outcome == .Sent)
+        assert(captured_path == "/run/telltale/telltale.sock")
+        assert(captured_req.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+        assert(captured_req.contains("pulpcms_build_ms=42"))
+        assert(captured_req.contains("pulpcms_pages_total=12"))
+        assert(captured_req.contains("pulpcms_slop_peak=17"))
+        assert(captured_req.contains("pulpcms_gate_pass=1"))
+
+        let missing_outcome = emit_to_socket(
+            "/run/telltale/missing.sock",
+            body,
+            |_p: str, _req: [u8]| true,
+        )
+        assert(missing_outcome == .Skipped { reason: .SocketAbsent })
+
+        let explicit_cfg = pulpcms.config.TelemetryConfig { enabled: true, socket_path: "/run/telltale/telltale.sock" }
+        let build_outcome = emit_build_telemetry(
+            explicit_cfg,
+            sample_metrics(true),
+            |p: str, req: [u8]| {
+                captured_path = p.clone()
+                captured_req = req_to_text(req)
+                true
+            },
+        )
+        assert(build_outcome == .Sent)
+        assert(captured_path == "/run/telltale/telltale.sock")
+        assert(captured_req.contains("pulpcms_build_ms=42"))
+        assert(captured_req.contains("pulpcms_pages_total=12"))
+        assert(captured_req.contains("pulpcms_slop_peak=17"))
+        assert(captured_req.contains("pulpcms_gate_pass=1"))
+
+        let env_cfg = pulpcms.config.TelemetryConfig { enabled: true, socket_path: "" }
+        std.sys.Env.TestControl.set("TELLTALE_UDS", "/run/telltale/telltale.sock")
+        let env_outcome = emit_build_telemetry(
+            env_cfg,
+            sample_metrics(false),
+            |_p: str, req: [u8]| {
+                captured_req = req_to_text(req)
+                true
+            },
+        )
+        assert(env_outcome == .Sent)
+        assert(captured_req.contains("pulpcms_gate_pass=0"))
+
+        let failed_tx = emit_build_telemetry(
+            env_cfg,
+            sample_metrics(true),
+            |_p: str, _req: [u8]| false,
+        )
+        assert(failed_tx == .Skipped { reason: .TransportFailed })
+    }
+}

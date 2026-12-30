@@ -1,0 +1,365 @@
+namespace pulpcms.telemetry
+
+// Optional standalone Unix-domain-socket telemetry client for PulpCMS (`telltale.sock`).
+//
+// Emits form-encoded `POST /v1/ingest` payloads containing the four build metrics
+// (`pulpcms_build_ms`, `pulpcms_pages_total`, `pulpcms_slop_peak`, `pulpcms_gate_pass`).
+// Acts as a silent no-op whenever telemetry is disabled, no socket is configured, the socket
+// is absent, its parent directory is not mode `0700`, any path component is a symlink or unsafe,
+// or the leaf entry does not carry POSIX socket mode bits (`S_IFSOCK`).
+//
+// Blood `0.0.26` limitation: `std.sys.Unix.connect` is blocking because the stdlib service does
+// not expose an `O_NONBLOCK` connect flag. Immediately after connecting, this client switches the
+// descriptor to non-blocking mode via `std.sys.Net.set_nonblocking(fd, true)` for send, receive,
+// and close semantics so post-connect I/O cannot stall a build.
+
+pub const DEFAULT_SOCKET_NAME: str = "telltale.sock"
+pub const ENV_SOCKET_PATH: str = "TELLTALE_UDS"
+pub const INGEST_PATH: str = "/v1/ingest"
+pub const MAX_SOCKET_PATH_LEN: u64 = 104
+pub const MAX_RECV_BYTES: u64 = 512
+
+priv const S_IFMT: u16 = 61440u16
+priv const S_IFDIR: u16 = 16384u16
+priv const S_IFSOCK: u16 = 49152u16
+priv const PERM_MASK: u16 = 511u16
+priv const DIR_MODE_0700: u16 = 448u16
+
+/// Core build metrics emitted at the completion of a PulpCMS build.
+@derive(Copy, Eq, Show)
+pub struct BuildTelemetry {
+    build_ms: u64,
+    pages_total: u64,
+    slop_peak: u64,
+    gate_pass: bool,
+}
+
+/// Single named unsigned-integer metric sample serialised into `POST /v1/ingest`.
+@derive(Eq, Show)
+pub struct MetricPoint {
+    name: str,
+    value: u64,
+}
+
+/// Structured reason describing why telemetry emission was skipped as a silent no-op.
+@derive(Copy, Eq, Show)
+pub enum SkipReason {
+    Disabled,
+    NoSocketConfigured,
+    UnsafePath,
+    SocketAbsent,
+    ParentNotPrivate,
+    SocketNotValid,
+    TransportFailed,
+}
+
+/// Non-failing outcome of a telemetry emission attempt.
+@derive(Copy, Eq, Show)
+pub enum TelemetryOutcome {
+    Sent,
+    Skipped { reason: SkipReason },
+}
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b == 45 || b == 95 || b == 46 || b == 126
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+/// Percent-encodes a UTF-8 string for safe `application/x-www-form-urlencoded` serialisation.
+pub fn percent_encode_form(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if is_unreserved_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex_upper(b >> 4))
+            out.push_byte(hex_upper(b & 15))
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_valid_metric_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 95 || b == 45 || b == 46 || b == 58
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Encodes metric points as a deterministic `application/x-www-form-urlencoded` body.
+/// Invalid or empty metric names are dropped silently rather than injected onto the wire.
+pub fn encode_metrics_form(points: [MetricPoint]) -> str {
+    let out = std.bytes.Bytes.new()
+    let wrote_any = false
+    let i: u64 = 0
+    while i < points.len() {
+        let p = points[i]
+        if is_valid_metric_name(p.name) {
+            if wrote_any { out.push_byte(38) }
+            out.push_str(percent_encode_form(p.name))
+            out.push_byte(61)
+            out.push_str("${p.value}")
+            wrote_any = true
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Encodes the four canonical PulpCMS build telemetry metrics as form-urlencoded text.
+pub fn encode_build_metrics_form(metrics: BuildTelemetry) -> str {
+    let gate_val = if metrics.gate_pass { 1u64 } else { 0u64 }
+    let points = [
+        MetricPoint { name: "pulpcms_build_ms", value: metrics.build_ms },
+        MetricPoint { name: "pulpcms_pages_total", value: metrics.pages_total },
+        MetricPoint { name: "pulpcms_slop_peak", value: metrics.slop_peak },
+        MetricPoint { name: "pulpcms_gate_pass", value: gate_val },
+    ]
+    encode_metrics_form(points)
+}
+
+/// Builds a minimal HTTP/1.1 `POST /v1/ingest` request frame with fixed safe headers.
+pub fn build_ingest_request(form_body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(form_body.len() + 144)
+    out.push_str("POST ${INGEST_PATH} HTTP/1.1\r\n")
+    out.push_str("Host: localhost\r\n")
+    out.push_str("Content-Type: application/x-www-form-urlencoded\r\n")
+    out.push_str("Content-Length: ${form_body.len()}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(form_body)
+    out.into_vec()
+}
+
+priv fn has_traversal_segment(path: str) -> bool {
+    let seg_start: u64 = 0
+    while seg_start <= path.len() {
+        let seg_end = std.text.find_byte_in(path, seg_start, path.len(), 47)
+        if seg_end == seg_start + 2 && path.byte(seg_start) == 46 && path.byte(seg_start + 1) == 46 {
+            return true
+        }
+        if seg_end == path.len() { break }
+        seg_start = seg_end + 1
+    }
+    false
+}
+
+/// Checks whether a candidate Unix socket path satisfies safety and `sun_path` length bounds.
+/// Rejects empty strings, oversized paths, NUL/CR/LF/backslash bytes, trailing slashes, and `..`.
+pub fn is_safe_socket_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_SOCKET_PATH_LEN { return false }
+    if path.byte(path.len() - 1) == 47 { return false }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 0 || b == 10 || b == 13 || b == 92 { return false }
+        i = i + 1
+    }
+    if has_traversal_segment(path) { return false }
+    true
+}
+
+/// Returns the parent directory of a validated socket path (`"."` when no slash is present).
+pub fn parent_dir(path: str) -> str {
+    let found = false
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47 { last = i; found = true }
+        i = i + 1
+    }
+    if !found { return "." }
+    if last == 0 { return "/" }
+    while last > 0 && path.byte(last - 1) == 47 { last = last - 1 }
+    if last == 0 { return "/" }
+    try { std.text.from_utf8_slice(path[0..last])? } catch { std.Malformed { .. } => "." }
+}
+
+priv fn join_dir_socket(dir: str, name: str) -> str {
+    let trimmed = std.text.trim(dir)
+    if trimmed.is_empty() { return "" }
+    if trimmed.ends_with("/") { "${trimmed}${name}" } else { "${trimmed}/${name}" }
+}
+
+/// Resolves the candidate socket path from explicit config, `TELLTALE_UDS`, or
+/// `$XDG_RUNTIME_DIR/telltale.sock`. Returns `.None` when disabled or unconfigured.
+pub fn resolve_socket_path(cfg: pulpcms.config.TelemetryConfig) -> Option<str> needs { std.sys.Env } {
+    if !cfg.enabled { return .None }
+    let configured = std.text.trim(cfg.socket_path)
+    if !configured.is_empty() { return .Some(configured) }
+    match std.sys.Env.var(ENV_SOCKET_PATH) {
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw)
+            if !trimmed.is_empty() { return .Some(trimmed) }
+        }
+        .None => (),
+    }
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(dir) => {
+            let candidate = join_dir_socket(dir, DEFAULT_SOCKET_NAME)
+            if candidate.is_empty() { .None } else { .Some(candidate) }
+        }
+        .None => .None,
+    }
+}
+
+/// Validates that the socket's parent directory is a real directory (not a symlink) with exact
+/// POSIX permissions `0700`. Fails closed on `mode == 0u16` and on any group/other bit set.
+pub fn validate_parent_dir_stat(st: std.sys.Stat) -> Option<SkipReason> {
+    if st.kind == std.sys.FileKind.Symlink { return .Some(.UnsafePath) }
+    if st.kind != std.sys.FileKind.Dir { return .Some(.UnsafePath) }
+    if (st.mode & S_IFMT) != S_IFDIR { return .Some(.ParentNotPrivate) }
+    if (st.mode & PERM_MASK) != DIR_MODE_0700 { return .Some(.ParentNotPrivate) }
+    .None
+}
+
+/// Validates that `lstat` metadata for the target entry identifies a genuine Unix domain socket.
+/// Refuses symlinks and unconditionally requires `(st.mode & 61440u16) == 49152u16` (`S_IFSOCK`),
+/// so `mode == 0u16` (including unbacked virtual layers) always fails closed with `.SocketNotValid`.
+pub fn validate_socket_stat(st: std.sys.Stat) -> Option<SkipReason> {
+    if st.kind == std.sys.FileKind.Symlink { return .Some(.UnsafePath) }
+    if st.kind != std.sys.FileKind.Other || (st.mode & S_IFMT) != S_IFSOCK {
+        return .Some(.SocketNotValid)
+    }
+    .None
+}
+
+priv fn stat_via_fs(path: str) -> Result<std.sys.Stat, SkipReason> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Err(.SocketAbsent)
+        std.sys.IoError { kind: .Denied, .. } | std.sys.IoError { kind: .NotPermitted, .. } => .Err(.ParentNotPrivate)
+        std.sys.IoError { .. } => .Err(.SocketNotValid)
+    }
+}
+
+/// Verifies path safety, parent `0700` directory mode, absence of symlinks at parent and leaf,
+/// and unconditional `S_IFSOCK` socket type using the supplied `lstat` function.
+pub fn check_socket_ready_with(
+    socket_path: str,
+    stat_fn: |str| -> Result<std.sys.Stat, SkipReason>,
+) -> Option<SkipReason> {
+    if !is_safe_socket_path(socket_path) { return .Some(.UnsafePath) }
+    let parent = parent_dir(socket_path)
+    let parent_st = match stat_fn(parent) {
+        .Ok(st) => st,
+        .Err(reason) => return .Some(reason),
+    }
+    match validate_parent_dir_stat(parent_st) {
+        .Some(reason) => return .Some(reason),
+        .None => (),
+    }
+    let sock_st = match stat_fn(socket_path) {
+        .Ok(st) => st,
+        .Err(reason) => return .Some(reason),
+    }
+    validate_socket_stat(sock_st)
+}
+
+/// Checks socket readiness against the active `std.sys.Fs` service.
+pub fn check_socket_ready(socket_path: str) -> Option<SkipReason> needs { std.sys.Fs } {
+    check_socket_ready_with(socket_path, |p: str| stat_via_fs(p))
+}
+
+/// Emits a form-encoded payload to `socket_path` via `stat_fn` and `transport` seams.
+/// Never fails; returns `.Skipped { reason }` on any policy check or transport failure.
+pub fn emit_to_socket_with(
+    socket_path: str,
+    form_body: str,
+    stat_fn: |str| -> Result<std.sys.Stat, SkipReason>,
+    transport: |str, [u8]| -> bool,
+) -> TelemetryOutcome {
+    match check_socket_ready_with(socket_path, stat_fn) {
+        .Some(reason) => return .Skipped { reason },
+        .None => (),
+    }
+    if form_body.is_empty() { return .Skipped { reason: .TransportFailed } }
+    let req = build_ingest_request(form_body)
+    if transport(socket_path, req) { .Sent } else { .Skipped { reason: .TransportFailed } }
+}
+
+/// Emits a form-encoded payload to `socket_path` after validating via `std.sys.Fs.lstat`.
+pub fn emit_to_socket(
+    socket_path: str,
+    form_body: str,
+    transport: |str, [u8]| -> bool,
+) -> TelemetryOutcome needs { std.sys.Fs } {
+    emit_to_socket_with(socket_path, form_body, |p: str| stat_via_fs(p), transport)
+}
+
+/// Resolves the socket path and emits build metrics using caller-supplied `stat_fn` and `transport`.
+pub fn emit_build_telemetry_with(
+    cfg: pulpcms.config.TelemetryConfig,
+    metrics: BuildTelemetry,
+    stat_fn: |str| -> Result<std.sys.Stat, SkipReason>,
+    transport: |str, [u8]| -> bool,
+) -> TelemetryOutcome needs { std.sys.Env } {
+    if !cfg.enabled { return .Skipped { reason: .Disabled } }
+    let path = match resolve_socket_path(cfg) {
+        .Some(p) => p,
+        .None => return .Skipped { reason: .NoSocketConfigured },
+    }
+    emit_to_socket_with(path, encode_build_metrics_form(metrics), stat_fn, transport)
+}
+
+/// Resolves the socket path and emits build metrics after validating via `std.sys.Fs.lstat`.
+pub fn emit_build_telemetry(
+    cfg: pulpcms.config.TelemetryConfig,
+    metrics: BuildTelemetry,
+    transport: |str, [u8]| -> bool,
+) -> TelemetryOutcome needs { std.sys.Env, std.sys.Fs } {
+    emit_build_telemetry_with(cfg, metrics, |p: str| stat_via_fs(p), transport)
+}
+
+/// Sends a raw HTTP request to a validated Unix socket using `std.sys.Unix` and `std.sys.Net`.
+///
+/// Honest Blood `0.0.26` note: `std.sys.Unix.connect(socket_path)` is blocking because there is
+/// no `O_NONBLOCK` connect flag in `std.sys.Unix`. Non-blocking mode is set immediately afterwards
+/// for `send_from`, best-effort `recv`, and `close_quiet`. Any error returns `false` silently.
+pub fn send_uds_request(socket_path: str, request: [u8]) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let fd = try { std.sys.Unix.connect(socket_path)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => return false }
+    let tx = std.bytes.Bytes.with_capacity(request.len())
+    tx.push_bytes(request)
+    let sent: u64 = 0
+    while sent < request.len() {
+        let n = try { std.sys.Net.send_from(fd, tx, sent)? } catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        sent = sent + n
+    }
+    let rx = std.bytes.Bytes.with_capacity(MAX_RECV_BYTES)
+    let _ = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => 0u64 }
+    true
+}
+
+/// Live entry point that resolves config/`TELLTALE_UDS`, validates parent `0700` and `S_IFSOCK`,
+/// and emits the four PulpCMS build metrics over `std.sys.Unix` (blocking connect, non-blocking I/O).
+pub fn emit_build_telemetry_live(
+    cfg: pulpcms.config.TelemetryConfig,
+    metrics: BuildTelemetry,
+) -> TelemetryOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if !cfg.enabled { return .Skipped { reason: .Disabled } }
+    let path = match resolve_socket_path(cfg) {
+        .Some(p) => p,
+        .None => return .Skipped { reason: .NoSocketConfigured },
+    }
+    match check_socket_ready(path) {
+        .Some(reason) => return .Skipped { reason },
+        .None => (),
+    }
+    let req = build_ingest_request(encode_build_metrics_form(metrics))
+    if send_uds_request(path, req) { .Sent } else { .Skipped { reason: .TransportFailed } }
+}
