@@ -90,6 +90,9 @@ priv fn parse_inline_list(raw: str) -> Vec<str> {
     let out = Vec.new<str>()
     for item in std.text.split(inner, ",") {
         let t = std.text.trim(item)
+        if t.len() >= 2 && (t.byte(0) == 34 || t.byte(0) == 39) && t.byte(t.len() - 1) == t.byte(0) {
+            t = std.text.trim(try { std.text.from_utf8_slice(t[1..t.len() - 1])? } catch { _ => "" })
+        }
         if !t.is_empty() { out.push(t) }
     }
     out
@@ -170,6 +173,8 @@ priv fn apply_spec_defaults(base: TokenSet, spec: DesignSpec) -> TokenSet {
 }
 
 /// Loads `tokens.toml` and optional `DESIGN.md` from `theme_dir`, refusing symlinks and unsafe paths.
+///
+/// Status: **Staged (unwired)** in CLI builds — retained for library use and future `compile_site` integration.
 pub fn load_theme(theme_dir: str, tokens_file: str, design_file: str) -> LoadedTheme needs { std.sys.Fs } fails { DesignError } {
     let .Some(tokens_raw) = read_safe_text(theme_dir, tokens_file)? else {
         fail .MissingFile { path: join_rel(theme_dir, tokens_file) }
@@ -188,6 +193,8 @@ pub fn load_theme(theme_dir: str, tokens_file: str, design_file: str) -> LoadedT
 }
 
 /// Loads a custom component HTML template into `reg`, failing closed on unsafe paths or missing files.
+///
+/// Status: **Staged (unwired)** in CLI builds — retained for library use and future `compile_site` integration.
 pub fn load_custom_component(mut reg: ComponentRegistry, components_dir: str, slot: str, rel_file: str) needs { std.sys.Fs } fails { DesignError } {
     let .Some(html) = read_safe_text(components_dir, rel_file)? else {
         fail .MissingCustomComponent { slot: slot.clone(), path: join_rel(components_dir, rel_file) }
@@ -208,6 +215,8 @@ priv fn load_slot_overrides(mut reg: ComponentRegistry, components_dir: str) nee
 
 /// Resolves the effective `LoadedTheme` for `site_id` across shared defaults, manifest overrides,
 /// optional per-site `tokens.toml` overrides, and optional custom component templates.
+///
+/// Status: **Staged (unwired)** in CLI builds — retained for library use and future `compile_site` integration.
 pub fn resolve_site_theme(
     manifest: pulpcms.config.Manifest,
     site_id: str,

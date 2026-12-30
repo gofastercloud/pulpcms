@@ -1,19 +1,10 @@
 namespace pulpcms.design
 
-/// First-party PulpCMS UI component catalogue slots.
+/// First-party PulpCMS UI component catalogue slots (**Staged (unwired)** library API;
+/// retained for follow-on wiring into `compile_site` and covered by unit tests).
 @derive(Copy, Eq, Show)
 pub enum ComponentKind {
-    Hero,
-    Nav,
-    Bento,
-    Cards,
-    Prose,
-    Code,
-    Pricing,
-    Faq,
-    Footer,
-    MediaStage,
-    ReleaseTable,
+    Hero, Nav, Bento, Cards, Prose, Code, Pricing, Faq, Footer, MediaStage, ReleaseTable,
 }
 
 /// Returns the canonical slot identifier for a built-in component kind.
@@ -70,7 +61,26 @@ pub fn register_custom(mut reg: ComponentRegistry, slot: str, template_html: str
     reg.overrides.insert(component_slot_name(kind), template_html.clone())
 }
 
-/// Substitutes `{{key}}` placeholders with HTML-escaped variable values.
+priv fn is_attr_sep(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 || b == 47 }
+
+priv fn is_uri_attr_context(template: str, pos: u64) -> bool {
+    let j = pos
+    while j > 0 && (template.byte(j - 1) == 32 || template.byte(j - 1) == 9) { j = j - 1 }
+    if j > 0 && (template.byte(j - 1) == 34 || template.byte(j - 1) == 39) {
+        j = j - 1
+        while j > 0 && (template.byte(j - 1) == 32 || template.byte(j - 1) == 9) { j = j - 1 }
+    }
+    if j == 0 || template.byte(j - 1) != 61 { return false }
+    j = j - 1
+    while j > 0 && (template.byte(j - 1) == 32 || template.byte(j - 1) == 9) { j = j - 1 }
+    let end = j
+    while j > 0 && !is_attr_sep(template.byte(j - 1)) && template.byte(j - 1) != 60 && template.byte(j - 1) != 62 { j = j - 1 }
+    if j == 0 || j == end || !is_attr_sep(template.byte(j - 1)) { return false }
+    let name = std.text.ascii_lower_str(try { std.text.from_utf8_slice(template[j..end])? } catch { _ => return false })
+    name == "href" || name == "src" || name == "action" || name == "formaction" || name == "poster" || name == "data" || name == "cite" || name == "xlink:href"
+}
+
+/// Substitutes `{{key}}` placeholders with HTML-escaped values, sanitising URI-bearing attributes.
 priv fn interpolate_escaped(template: str, vars: Map<str, str>) -> str {
     let out = std.text.Builder.new()
     let i: u64 = 0
@@ -79,9 +89,8 @@ priv fn interpolate_escaped(template: str, vars: Map<str, str>) -> str {
             let close = try { std.text.find_from(template, "}}", i + 2)? } catch { _ => template.len() }
             if close < template.len() {
                 let raw_key = try { std.text.from_utf8_slice(template[i + 2..close])? } catch { _ => "" }
-                let key = std.text.trim(raw_key)
-                let val = vars.get(key) ?? ""
-                out.push_str(esc(val))
+                let val = vars.get(std.text.trim(raw_key)) ?? ""
+                if is_uri_attr_context(template, i) { out.push_str(safe_uri(val)) } else { out.push_str(esc(val)) }
                 i = close + 2
                 continue
             }
@@ -110,15 +119,7 @@ priv fn esc(text: str) -> str {
 
 priv fn safe_uri(url: str) -> str {
     let t = std.text.trim(url)
-    let lower = std.text.ascii_lower_str(t)
-    let i: u64 = 0
-    while i < t.len() {
-        if t.byte(i) < 32 { return "" }
-        i = i + 1
-    }
-    if lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:") || lower.starts_with("file:") {
-        return ""
-    }
+    if !pulpcms.content.is_safe_href(t[0..t.len()]) { return "" }
     esc(t)
 }
 
@@ -327,6 +328,8 @@ pub fn render_footer(p: FooterProps) -> str {
 }
 
 /// Properties for the `media_stage` editorial image or responsive video showcase.
+/// Note: `autoplay: true` intentionally emits `data-autoplay="reduced-motion-safe"` instead of the
+/// native HTML `autoplay` attribute so zero-JS pages never force motion against user preferences.
 @derive(Eq, Show)
 pub struct MediaStageProps {
     src: str, alt: str, caption: str = "", width: u64 = 0, height: u64 = 0,
@@ -379,6 +382,7 @@ pub fn media_stage_css() -> str {
 
 priv fn render_video_stage_inner(mut out: std.text.Builder, p: MediaStageProps, mp4: str, webm: str, poster_src: str, dims: str) {
     let p_attr = if !poster_src.is_empty() { " poster=\"${poster_src}\"" } else { "" }
+    // Intentional: emit data-autoplay marker rather than bare HTML autoplay so reduced-motion users are respected.
     let flags = "${if p.controls { " controls" } else { "" }}${if p.muted || p.autoplay { " muted" } else { "" }}${if p.loop_video { " loop" } else { "" }}${if p.autoplay { " data-autoplay=\"reduced-motion-safe\"" } else { "" }}"
     out.push_str("<figure class=\"pulp-media-stage pulp-video-stage\">\n")
     out.push_str("  <video class=\"pulp-video\"${dims}${p_attr}${flags} playsinline preload=\"${safe_preload_mode(p.preload)}\" aria-label=\"${esc(p.alt)}\">\n")

@@ -34,13 +34,18 @@ test "escapes JSON-LD safely across non-ASCII UTF-8 and control characters" {
     assert(!json_ld.contains("</script>"))
 }
 
-test "defaults accent_text to AAA dark-ground pink and emits bds CSS var aliases" {
+test "defaults accent_text to WCAG AA on light ground and derives AAA pink on dark override" {
     let defaults = TokenSet {}
-    assert(defaults.colours.accent_text == "#FF8FA3")
-    let fg = parse_hex_colour(defaults.colours.accent_text)?
-    assert(contrast_ratio(fg, parse_hex_colour("#07080B")?) >= 7.0)
-    assert(contrast_ratio(fg, parse_hex_colour("#111318")?) >= 7.0)
-    assert(meets_wcag_aa(defaults.colours.accent_text, "#07080B", false)?)
+    assert(defaults.colours.accent_text == "#1d4ed8")
+    assert(meets_wcag_aa(defaults.colours.accent_text, defaults.colours.bg, false)?)
+    assert(meets_wcag_aa(defaults.colours.accent_text, defaults.colours.surface, false)?)
+    assert(meets_wcag_aa(defaults.colours.accent_text, defaults.colours.surface_alt, false)?)
+
+    let dark_auto = parse_tokens_toml("[colours]\nbg = \"#07080B\"\naccent = \"#BE123C\"\n")?
+    assert(dark_auto.colours.accent_text == "#FF8FA3")
+    let dark_fg = parse_hex_colour(dark_auto.colours.accent_text)?
+    assert(contrast_ratio(dark_fg, parse_hex_colour("#07080B")?) >= 7.0)
+    assert(contrast_ratio(dark_fg, parse_hex_colour("#111318")?) >= 7.0)
 
     let custom = parse_tokens_toml("[colours]\nbg = \"#07080B\"\naccent = \"#BE123C\"\naccent_text = \"#FDA4AF\"\n")?
     assert(custom.colours.accent_text == "#FDA4AF")
@@ -49,11 +54,11 @@ test "defaults accent_text to AAA dark-ground pink and emits bds CSS var aliases
         assert(e is DesignError.InvalidColour { .. })
         TokenSet {}
     }}
-    assert(e_bad.colours.accent_text == "#FF8FA3")
+    assert(e_bad.colours.accent_text == "#1d4ed8")
 
     let css = tokens_to_css(defaults)
     let dashes = "--"
-    assert(css.contains("${pulp_var("accent-text")}: #FF8FA3;"))
+    assert(css.contains("${pulp_var("accent-text")}: #1d4ed8;"))
     assert(css.contains("${dashes}bds-bg: var(${pulp_var("bg")});"))
     assert(css.contains("${dashes}bds-surface: var(${pulp_var("surface")});"))
     assert(css.contains("${dashes}bds-text: var(${pulp_var("text")});"))
@@ -62,4 +67,93 @@ test "defaults accent_text to AAA dark-ground pink and emits bds CSS var aliases
     assert(css.contains("${dashes}bds-border: var(${pulp_var("border")});"))
     assert(css.contains("${dashes}bds-font-heading: var(${pulp_var("font-heading")});"))
     assert(css.contains("${dashes}bds-container-max: var(${pulp_var("container-max")});"))
+}
+
+test "updates accent_text across all palette presets with WCAG AA contrast" {
+    let palettes = ["indigo", "slate", "forest", "warm"]
+    for pal in palettes {
+        let t = apply_design_system_defaults(TokenSet {}, pulpcms.config.DesignSystem { palette: pal.clone() })
+        assert(t.colours.accent_text == t.colours.accent)
+        assert(meets_wcag_aa(t.colours.accent_text, t.colours.bg, false)?)
+        assert(meets_wcag_aa(t.colours.accent_text, t.colours.surface, false)?)
+    }
+    let unknown = apply_design_system_defaults(TokenSet {}, pulpcms.config.DesignSystem { palette: "unknown" })
+    assert(unknown.colours.accent_text == "#1d4ed8")
+}
+
+test "rejects duplicate TOML sections and unsafe CSS tokens" {
+    let e_dup = try {
+        let _ = parse_tokens_toml("[colours]\nbg = \"#fff\"\n[colours]\naccent = \"#000\"\n")?
+        TokenSet {}
+    } catch { e => {
+        assert(e is DesignError.DuplicateSection { section: "colours", line: 3 })
+        TokenSet { name: "dup" }
+    }}
+    assert(e_dup.name == "dup")
+
+    let e_alias = try {
+        let _ = parse_tokens_toml("[colours]\nbg = \"#fff\"\n[colors]\naccent = \"#000\"\n")?
+        TokenSet {}
+    } catch { e => {
+        assert(e is DesignError.DuplicateSection { section: "colours", line: 3 })
+        TokenSet { name: "alias" }
+    }}
+    assert(e_alias.name == "alias")
+
+    let bad_vals = [
+        "url(https://evil.example/x.css)",
+        "URL(javascript:alert(1))",
+        "Inter /* comment */",
+        "Inter */ body { color: red",
+        "Inter\\\\75 rl(x)",
+        "expression(alert(1))",
+    ]
+    for bad in bad_vals {
+        let res = try {
+            let _ = parse_tokens_toml("[typography]\nfont_body = \"${bad}\"\n")?
+            "ok"
+        } catch { e => {
+            assert(e is DesignError.InvalidValue { section: "typography", key: "font_body", .. })
+            "rejected"
+        }}
+        assert(res == "rejected")
+    }
+    let e_bs_raw = try {
+        let _ = parse_tokens_toml("[typography]\nfont_body = 'Inter\\75 rl(x)'\n")?
+        "ok"
+    } catch { e => {
+        assert(e is DesignError.InvalidValue { section: "typography", key: "font_body", .. })
+        "rejected"
+    }}
+    assert(e_bs_raw == "rejected")
+}
+
+test "validates URIs inside custom component template interpolation and strips quotes in DESIGN.md lists" {
+    let reg = new_registry()
+    register_custom(mut reg, "hero", "<a href=\"{{url}}\" data-label=\"{{label}}\" src='{{img}}'>{{text}}</a>")?
+    let vars = Map.new<str, str>()
+    vars.insert("url", "javascript:alert(1)")
+    vars.insert("img", "data:image/svg+xml,<svg/>")
+    vars.insert("label", "javascript:not-a-uri-attr")
+    vars.insert("text", "Hello <Team>")
+    let out = resolve_component(reg, "hero", "", vars)?
+    assert(out.contains("href=\"\""))
+    assert(out.contains("src=''"))
+    assert(out.contains("data-label=\"javascript:not-a-uri-attr\""))
+    assert(out.contains(">Hello &lt;Team&gt;</a>"))
+
+    let safe_vars = Map.new<str, str>()
+    safe_vars.insert("url", "https://bordersquirrel.example/docs")
+    safe_vars.insert("img", "/assets/hero.png")
+    safe_vars.insert("label", "ok")
+    safe_vars.insert("text", "Docs")
+    let safe_out = resolve_component(reg, "hero", "", safe_vars)?
+    assert(safe_out.contains("href=\"https://bordersquirrel.example/docs\""))
+    assert(safe_out.contains("src='/assets/hero.png'"))
+
+    let spec = parse_design_md("---\ncomponents: [\"hero\", 'nav', prose]\n---\nBody\n")?
+    assert(spec.components.len() == 3)
+    assert(spec.components[0] == "hero")
+    assert(spec.components[1] == "nav")
+    assert(spec.components[2] == "prose")
 }

@@ -6,6 +6,7 @@ pub enum DesignError {
     IoError { path: str, message: str },
     SyntaxError { path: str, line: u64, message: str },
     UnknownSection { section: str, line: u64 },
+    DuplicateSection { section: str, line: u64 },
     UnknownKey { section: str, key: str, line: u64 },
     DuplicateKey { section: str, key: str, line: u64 },
     InvalidValue { section: str, key: str, value: str, line: u64 },
@@ -31,7 +32,7 @@ pub struct Rgb {
 pub struct ColourTokens {
     bg: str = "#ffffff", surface: str = "#f8fafc", surface_alt: str = "#eef2f6",
     text: str = "#0f172a", text_muted: str = "#475569", accent: str = "#1d4ed8",
-    accent_ink: str = "#ffffff", accent_text: str = "#FF8FA3", border: str = "#cbd5e1",
+    accent_ink: str = "#ffffff", accent_text: str = "#1d4ed8", border: str = "#cbd5e1",
 }
 
 /// Typography tokens for headings, body prose, monospace code, and modular scale.
@@ -163,13 +164,12 @@ pub fn meets_wcag_aa(fg_hex: str, bg_hex: str, large_text: bool) -> bool fails {
 
 priv fn is_safe_css_value(val: str) -> bool {
     if val.is_empty() { return false }
-    let i: u64 = 0
-    while i < val.len() {
+    for i in 0..val.len() {
         let b = val.byte(i)
-        if b < 32 || b == 59 || b == 123 || b == 125 || b == 60 || b == 62 { return false }
-        i = i + 1
+        if b < 32 || b == 127 || b == 59 || b == 123 || b == 125 || b == 60 || b == 62 || b == 92 { return false }
     }
-    true
+    let low = std.text.ascii_lower_str(val)
+    !low.contains("url(") && !low.contains("/*") && !low.contains("*/") && !low.contains("expression(")
 }
 
 priv fn require_css_val(section: str, key: str, val: str, line: u64) fails { DesignError } {
@@ -316,6 +316,7 @@ priv fn slice_utf8(raw: str, lo: u64, hi: u64, line: u64) -> str fails { DesignE
 /// - `[motion]`: `duration_fast`, `duration_base`, `easing`
 pub fn apply_tokens_override(base: TokenSet, toml_text: str) -> TokenSet fails { DesignError } {
     let tokens = base.clone()
+    let seen_sections = Set.new<str>()
     let seen_keys = Set.new<str>()
     let section = ""
     let line_num: u64 = 0
@@ -329,7 +330,9 @@ pub fn apply_tokens_override(base: TokenSet, toml_text: str) -> TokenSet fails {
             }
             let header = std.text.trim(slice_utf8(trimmed, 1, trimmed.len() - 1, line_num)?)
             if !is_valid_token_section(header) { fail .UnknownSection { section: header, line: line_num } }
-            section = header
+            let norm_sec = if header == "colors" { "colours" } else { header.clone() }
+            if !seen_sections.insert(norm_sec.clone()) { fail .DuplicateSection { section: norm_sec, line: line_num } }
+            section = norm_sec
             continue
         }
         if section.is_empty() { fail .SyntaxError { path: "tokens.toml", line: line_num, message: "key-value outside section" } }
@@ -338,9 +341,13 @@ pub fn apply_tokens_override(base: TokenSet, toml_text: str) -> TokenSet fails {
         let key = std.text.trim(slice_utf8(trimmed, 0, eq, line_num)?)
         let raw_val = std.text.trim(slice_utf8(trimmed, eq + 1, trimmed.len(), line_num)?)
         if key.is_empty() { fail .SyntaxError { path: "tokens.toml", line: line_num, message: "empty key" } }
-        let norm_sec = if section == "colors" { "colours" } else { section.clone() }
-        if !seen_keys.insert("${norm_sec}:${key}") { fail .DuplicateKey { section: norm_sec, key, line: line_num } }
-        apply_token_entry(mut tokens, norm_sec, key, move parse_quoted_str(raw_val, "tokens.toml", line_num)?, line_num)?
+        if !seen_keys.insert("${section}:${key}") { fail .DuplicateKey { section: section.clone(), key, line: line_num } }
+        apply_token_entry(mut tokens, section.clone(), key, move parse_quoted_str(raw_val, "tokens.toml", line_num)?, line_num)?
+    }
+    if seen_keys.contains("colours:bg") && !seen_keys.contains("colours:accent_text") {
+        let bg_rgb = parse_hex_colour(tokens.colours.bg)?
+        let at_rgb = parse_hex_colour(tokens.colours.accent_text)?
+        if relative_luminance(bg_rgb) < 0.2 && contrast_ratio(at_rgb, bg_rgb) < 4.5 { tokens.colours.accent_text = "#FF8FA3" }
     }
     tokens
 }
@@ -350,14 +357,15 @@ pub fn parse_tokens_toml(toml_text: str) -> TokenSet fails { DesignError } {
     apply_tokens_override(TokenSet {}, toml_text)?
 }
 
-/// Applies named palette presets and font overrides from a resolved `pulpcms.config.DesignSystem`.
+/// Applies named palette presets (`indigo`, `slate`, `forest`, `warm`) and font overrides
+/// from a resolved `pulpcms.config.DesignSystem`. Unknown palette names leave `base` colours unchanged.
 pub fn apply_design_system_defaults(base: TokenSet, ds: pulpcms.config.DesignSystem) -> TokenSet {
     let out = base.clone()
     let pal = std.text.ascii_lower_str(std.text.trim(ds.palette))
-    if pal == "indigo" { out.colours.accent = "#4338ca"; out.colours.accent_ink = "#ffffff"; out.colours.surface = "#f5f7ff" }
-    else if pal == "slate" { out.colours.accent = "#0f172a"; out.colours.accent_ink = "#f8fafc"; out.colours.surface = "#f1f5f9" }
-    else if pal == "forest" { out.colours.accent = "#166534"; out.colours.accent_ink = "#ffffff"; out.colours.surface = "#f0fdf4" }
-    else if pal == "warm" { out.colours.bg = "#fffdf8"; out.colours.surface = "#faf3e6"; out.colours.accent = "#9a3412"; out.colours.accent_ink = "#ffffff" }
+    if pal == "indigo" { out.colours.accent = "#4338ca"; out.colours.accent_ink = "#ffffff"; out.colours.accent_text = "#4338ca"; out.colours.surface = "#f5f7ff" }
+    else if pal == "slate" { out.colours.accent = "#0f172a"; out.colours.accent_ink = "#f8fafc"; out.colours.accent_text = "#0f172a"; out.colours.surface = "#f1f5f9" }
+    else if pal == "forest" { out.colours.accent = "#166534"; out.colours.accent_ink = "#ffffff"; out.colours.accent_text = "#166534"; out.colours.surface = "#f0fdf4" }
+    else if pal == "warm" { out.colours.bg = "#fffdf8"; out.colours.surface = "#faf3e6"; out.colours.accent = "#9a3412"; out.colours.accent_ink = "#ffffff"; out.colours.accent_text = "#9a3412" }
     if !ds.font_heading.is_empty() && is_safe_css_value(ds.font_heading) { out.typography.font_heading = ds.font_heading.clone() }
     if !ds.font_body.is_empty() && is_safe_css_value(ds.font_body) { out.typography.font_body = ds.font_body.clone() }
     out
