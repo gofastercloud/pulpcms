@@ -33,3 +33,33 @@ test "escapes JSON-LD safely across non-ASCII UTF-8 and control characters" {
     assert(json_ld.contains("Café notes \\u0026 \\u003c/script\\u003e"))
     assert(!json_ld.contains("</script>"))
 }
+
+test "defaults accent_text to AAA dark-ground pink and emits bds CSS var aliases" {
+    let defaults = TokenSet {}
+    assert(defaults.colours.accent_text == "#FF8FA3")
+    let fg = parse_hex_colour(defaults.colours.accent_text)?
+    assert(contrast_ratio(fg, parse_hex_colour("#07080B")?) >= 7.0)
+    assert(contrast_ratio(fg, parse_hex_colour("#111318")?) >= 7.0)
+    assert(meets_wcag_aa(defaults.colours.accent_text, "#07080B", false)?)
+
+    let custom = parse_tokens_toml("[colours]\nbg = \"#07080B\"\naccent = \"#BE123C\"\naccent_text = \"#FDA4AF\"\n")?
+    assert(custom.colours.accent_text == "#FDA4AF")
+
+    let e_bad = try { let _ = parse_tokens_toml("[colours]\naccent_text = \"nope\"\n")?; TokenSet {} } catch { e => {
+        assert(e is DesignError.InvalidColour { .. })
+        TokenSet {}
+    }}
+    assert(e_bad.colours.accent_text == "#FF8FA3")
+
+    let css = tokens_to_css(defaults)
+    let dashes = "--"
+    assert(css.contains("${pulp_var("accent-text")}: #FF8FA3;"))
+    assert(css.contains("${dashes}bds-bg: var(${pulp_var("bg")});"))
+    assert(css.contains("${dashes}bds-surface: var(${pulp_var("surface")});"))
+    assert(css.contains("${dashes}bds-text: var(${pulp_var("text")});"))
+    assert(css.contains("${dashes}bds-accent: var(${pulp_var("accent")});"))
+    assert(css.contains("${dashes}bds-accent-text: var(${pulp_var("accent-text")});"))
+    assert(css.contains("${dashes}bds-border: var(${pulp_var("border")});"))
+    assert(css.contains("${dashes}bds-font-heading: var(${pulp_var("font-heading")});"))
+    assert(css.contains("${dashes}bds-container-max: var(${pulp_var("container-max")});"))
+}

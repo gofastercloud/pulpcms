@@ -31,7 +31,7 @@ pub struct Rgb {
 pub struct ColourTokens {
     bg: str = "#ffffff", surface: str = "#f8fafc", surface_alt: str = "#eef2f6",
     text: str = "#0f172a", text_muted: str = "#475569", accent: str = "#1d4ed8",
-    accent_ink: str = "#ffffff", border: str = "#cbd5e1",
+    accent_ink: str = "#ffffff", accent_text: str = "#FF8FA3", border: str = "#cbd5e1",
 }
 
 /// Typography tokens for headings, body prose, monospace code, and modular scale.
@@ -244,6 +244,7 @@ priv fn apply_colour_key(mut c: ColourTokens, key: str, val: str, line: u64) fai
     else if key == "text_muted" { c.text_muted = hex }
     else if key == "accent" { c.accent = hex }
     else if key == "accent_ink" { c.accent_ink = hex }
+    else if key == "accent_text" { c.accent_text = hex }
     else if key == "border" { c.border = hex }
     else { fail .UnknownKey { section: "colours", key: key.clone(), line } }
 }
@@ -309,7 +310,7 @@ priv fn slice_utf8(raw: str, lo: u64, hi: u64, line: u64) -> str fails { DesignE
 ///
 /// Supported sections and keys (every value must be a quoted string):
 /// - `[meta]`: `name`
-/// - `[colours]` (alias `[colors]`): `bg`, `surface`, `surface_alt`, `text`, `text_muted`, `accent`, `accent_ink`, `border`
+/// - `[colours]` (alias `[colors]`): `bg`, `surface`, `surface_alt`, `text`, `text_muted`, `accent`, `accent_ink`, `accent_text`, `border`
 /// - `[typography]`: `font_heading`, `font_body`, `font_mono`, `scale_base`, `scale_ratio`
 /// - `[spacing]`: `unit`, `radius_sm`, `radius_md`, `radius_lg`, `container_max`
 /// - `[motion]`: `duration_fast`, `duration_base`, `easing`
@@ -377,6 +378,7 @@ pub fn tokens_to_css(tokens: TokenSet) -> str {
     push_var_decl(mut out, "text-muted", tokens.colours.text_muted)
     push_var_decl(mut out, "accent", tokens.colours.accent)
     push_var_decl(mut out, "accent-ink", tokens.colours.accent_ink)
+    push_var_decl(mut out, "accent-text", tokens.colours.accent_text)
     push_var_decl(mut out, "border", tokens.colours.border)
     push_var_decl(mut out, "font-heading", tokens.typography.font_heading)
     push_var_decl(mut out, "font-body", tokens.typography.font_body)
@@ -391,6 +393,17 @@ pub fn tokens_to_css(tokens: TokenSet) -> str {
     push_var_decl(mut out, "duration-fast", tokens.motion.duration_fast)
     push_var_decl(mut out, "duration-base", tokens.motion.duration_base)
     push_var_decl(mut out, "easing", tokens.motion.easing)
+    let alias_names = [
+        "bg", "surface", "surface-alt", "text", "text-muted",
+        "accent", "accent-ink", "accent-text", "border",
+        "font-heading", "font-body", "font-mono", "scale-base", "scale-ratio",
+        "space-unit", "radius-sm", "radius-md", "radius-lg", "container-max",
+        "duration-fast", "duration-base", "easing",
+    ]
+    let dashes = "--"
+    for n in alias_names {
+        out.push_str("  ${dashes}bds-${n}: var(${pulp_var(n)});\n")
+    }
     out.push_str("}\n")
     out.finish()
 }
