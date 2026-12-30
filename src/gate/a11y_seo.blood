@@ -38,7 +38,7 @@ pub fn classify_wcag_level(ratio: f64, large_text: bool) -> WcagLevel {
 }
 
 priv fn strip_css_comments(css: str) -> str {
-    let out = std.text.Builder.new()
+    let out = std.bytes.Bytes.with_capacity(css.len())
     let i: u64 = 0
     while i < css.len() {
         if i + 1 < css.len() && css.byte(i) == 47 && css.byte(i + 1) == 42 {
@@ -46,7 +46,7 @@ priv fn strip_css_comments(css: str) -> str {
             i = if end < css.len() { end + 2 } else { css.len() }
         } else { out.push_byte(css.byte(i)); i = i + 1 }
     }
-    out.finish()
+    try { out.to_str()? } catch { _ => "" }
 }
 
 priv fn named_css_colour(name: str) -> Option<pulpcms.design.Rgb> {

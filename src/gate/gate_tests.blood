@@ -105,6 +105,24 @@ body { color: var(--fg); background-color: var(--bg); }
     assert(audit_css_contrast("page.html", extract_inline_styles(html), false).is_empty())
 }
 
+test "css comment stripping preserves non-ascii utf-8 bytes without trapping" {
+    let css = r#"
+/* Typographic note — em-dash, curly quotes “example”, café, arrow → */
+:root { --bg: #ffffff; --weak: #94a3b8; --label: "café — → ✓"; }
+.quote::before { content: "“—”"; }
+.after-utf8 { color: var(--weak); background-color: var(--bg); }
+/* Unclosed trailing comment — still safe"#
+    let vars = parse_css_custom_properties(css)
+    assert(try { vars.get("--label")?.clone() } catch { _ => "" } == "\"café — → ✓\"")
+    let issues = audit_css_contrast("utf8.css", css, false)
+    assert(issues.len() == 1)
+    assert(issues[0].selector == ".after-utf8")
+    assert(issues[0].level == WcagLevel.Fail)
+
+    let html = "<html><head><style>/* — */ .ok::after{content:\"→\";} .ok{color:#111;background:#fff;}</style></head></html>"
+    assert(audit_css_contrast("utf8.html", extract_inline_styles(html), false).is_empty())
+}
+
 test "html audit catches broken links, missing images, missing alt, unsafe schemes, seo gaps, and unsafe json-ld" {
     let known = Set.new<str>()
     let _ = known.insert("index.html")
