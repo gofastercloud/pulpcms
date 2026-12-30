@@ -1,0 +1,420 @@
+namespace pulpcms.design
+
+/// Structured fail-closed errors returned by token parsing, component lookup, and theme loading.
+@derive(Eq, Show)
+pub enum DesignError {
+    IoError { path: str, message: str },
+    SyntaxError { path: str, line: u64, message: str },
+    UnknownSection { section: str, line: u64 },
+    UnknownKey { section: str, key: str, line: u64 },
+    DuplicateKey { section: str, key: str, line: u64 },
+    InvalidValue { section: str, key: str, value: str, line: u64 },
+    InvalidColour { value: str, line: u64 },
+    UnsafePath { path: str },
+    SymlinkRefused { path: str },
+    MissingFile { path: str },
+    UnknownComponent { name: str },
+    UnknownSite { id: str },
+    MissingCustomComponent { slot: str, path: str },
+}
+
+/// sRGB colour triple stored as 8-bit channels.
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+/// Colour palette tokens validated as hex colour literals.
+@derive(Eq, Show)
+pub struct ColourTokens {
+    bg: str = "#ffffff", surface: str = "#f8fafc", surface_alt: str = "#eef2f6",
+    text: str = "#0f172a", text_muted: str = "#475569", accent: str = "#1d4ed8",
+    accent_ink: str = "#ffffff", border: str = "#cbd5e1",
+}
+
+/// Typography tokens for headings, body prose, monospace code, and modular scale.
+@derive(Eq, Show)
+pub struct TypeTokens {
+    font_heading: str = "system-ui, sans-serif", font_body: str = "system-ui, sans-serif",
+    font_mono: str = "ui-monospace, monospace", scale_base: str = "1rem", scale_ratio: str = "1.25",
+}
+
+/// Spacing, radius, and container width tokens.
+@derive(Eq, Show)
+pub struct SpacingTokens {
+    unit: str = "0.25rem", radius_sm: str = "0.25rem", radius_md: str = "0.5rem",
+    radius_lg: str = "1rem", container_max: str = "72rem",
+}
+
+/// Motion timing and easing tokens.
+@derive(Eq, Show)
+pub struct MotionTokens {
+    duration_fast: str = "120ms", duration_base: str = "220ms",
+    easing: str = "cubic-bezier(0.2, 0.8, 0.2, 1)",
+}
+
+/// Complete declarative token set driving CSS custom properties and component styling.
+@derive(Eq, Show)
+pub struct TokenSet {
+    name: str = "default",
+    colours: ColourTokens = ColourTokens {},
+    typography: TypeTokens = TypeTokens {},
+    spacing: SpacingTokens = SpacingTokens {},
+    motion: MotionTokens = MotionTokens {},
+}
+
+/// Builds a PulpCMS CSS custom property name without exposing a bare prefix flag literal.
+pub fn pulp_var(name: str) -> str {
+    let dashes = "--"
+    let prefix = "pulp-"
+    "${dashes}${prefix}${name}"
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    -1
+}
+
+priv fn parse_hex_pair(hi: u8, lo: u8) -> i64 {
+    let a = hex_digit(hi)
+    let b = hex_digit(lo)
+    if a < 0 || b < 0 { return -1 }
+    a * 16 + b
+}
+
+/// Parses `#rgb` or `#rrggbb` into an `Rgb` value; fails closed on invalid syntax.
+pub fn parse_hex_colour(value: str) -> Rgb fails { DesignError } {
+    let t = std.text.trim(value)
+    if t.is_empty() || t.byte(0) != 35 { fail .InvalidColour { value: t, line: 0 } }
+    if t.len() == 4 {
+        let r = hex_digit(t.byte(1))
+        let g = hex_digit(t.byte(2))
+        let b = hex_digit(t.byte(3))
+        if r < 0 || g < 0 || b < 0 { fail .InvalidColour { value: t, line: 0 } }
+        return Rgb { r: (r * 17).to_u8(), g: (g * 17).to_u8(), b: (b * 17).to_u8() }
+    }
+    if t.len() == 7 {
+        let r = parse_hex_pair(t.byte(1), t.byte(2))
+        let g = parse_hex_pair(t.byte(3), t.byte(4))
+        let b = parse_hex_pair(t.byte(5), t.byte(6))
+        if r < 0 || g < 0 || b < 0 { fail .InvalidColour { value: t, line: 0 } }
+        return Rgb { r: r.to_u8(), g: g.to_u8(), b: b.to_u8() }
+    }
+    fail .InvalidColour { value: t, line: 0 }
+}
+
+priv fn approx_ln(x: f64) -> f64 {
+    let v = x
+    let k: i64 = 0
+    while v < 0.7 { v = v * 2.0; k = k - 1 }
+    while v > 1.4 { v = v * 0.5; k = k + 1 }
+    let u = (v - 1.0) / (v + 1.0)
+    let u2 = u * u
+    let term = u
+    let sum = u
+    let n: u64 = 1
+    while n <= 9 { term = term * u2; sum = sum + term / (2 * n + 1).to_f64(); n = n + 1 }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+priv fn approx_exp(x: f64) -> f64 {
+    let scaled = x / 16.0
+    let term = 1.0
+    let sum = 1.0
+    let i: u64 = 1
+    while i <= 10 { term = term * scaled / i.to_f64(); sum = sum + term; i = i + 1 }
+    let s1 = sum * sum
+    let s2 = s1 * s1
+    let s3 = s2 * s2
+    s3 * s3
+}
+
+priv fn linearise_channel(channel: u8) -> f64 {
+    let c = channel.to_f64() / 255.0
+    if c <= 0.04045 { return c / 12.92 }
+    approx_exp(2.4 * approx_ln((c + 0.055) / 1.055))
+}
+
+/// Computes WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+pub fn relative_luminance(rgb: Rgb) -> f64 {
+    0.2126 * linearise_channel(rgb.r) + 0.7152 * linearise_channel(rgb.g) + 0.0722 * linearise_channel(rgb.b)
+}
+
+/// Computes WCAG 2.1 contrast ratio between two sRGB colours in `[1.0, 21.0]`.
+pub fn contrast_ratio(fg: Rgb, bg: Rgb) -> f64 {
+    let l1 = relative_luminance(fg)
+    let l2 = relative_luminance(bg)
+    let hi = if l1 >= l2 { l1 } else { l2 }
+    let lo = if l1 >= l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns true when the hex foreground/background pair satisfies WCAG AA contrast.
+pub fn meets_wcag_aa(fg_hex: str, bg_hex: str, large_text: bool) -> bool fails { DesignError } {
+    let fg = parse_hex_colour(fg_hex)?
+    let bg = parse_hex_colour(bg_hex)?
+    let min_ratio = if large_text { 3.0 } else { 4.5 }
+    contrast_ratio(fg, bg) >= min_ratio
+}
+
+priv fn is_safe_css_value(val: str) -> bool {
+    if val.is_empty() { return false }
+    let i: u64 = 0
+    while i < val.len() {
+        let b = val.byte(i)
+        if b < 32 || b == 59 || b == 123 || b == 125 || b == 60 || b == 62 { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn require_css_val(section: str, key: str, val: str, line: u64) fails { DesignError } {
+    if !is_safe_css_value(val) {
+        fail .InvalidValue { section: section.clone(), key: key.clone(), value: val.clone(), line }
+    }
+}
+
+priv fn require_colour_val(val: str, line: u64) -> str fails { DesignError } {
+    let _ = try { parse_hex_colour(val)? } catch { _ => fail .InvalidColour { value: val.clone(), line } }
+    std.text.trim(val)
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    // Quote state: 0 = unquoted, 1 = single, 2 = double, 3 = escaped double.
+    let mode: u8 = 0
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        mode = match (mode, ch) {
+            (0, 35) => return try { std.text.from_utf8_slice(line[0..i])? } catch { _ => "" },
+            (0, 39) => 1,
+            (0, 34) => 2,
+            (1, 39) => 0,
+            (2, 92) => 3,
+            (2, 34) => 0,
+            (3, _) => 2,
+            _ => mode,
+        }
+    }
+    line.clone()
+}
+
+priv fn parse_quoted_str(raw: str, path: str, line: u64) -> str fails { DesignError } {
+    if raw.len() < 2 { fail .SyntaxError { path: path.clone(), line, message: "expected quoted string" } }
+    let q = raw.byte(0)
+    if (q != 34 && q != 39) || raw.byte(raw.len() - 1) != q {
+        fail .SyntaxError { path: path.clone(), line, message: "unterminated string literal" }
+    }
+    let inner = try { std.text.from_utf8_slice(raw[1..raw.len() - 1])? } catch {
+        _ => fail .SyntaxError { path: path.clone(), line, message: "invalid UTF-8 in string" }
+    }
+    if q == 39 { return inner }
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == 92 {
+            if i + 1 >= inner.len() { fail .SyntaxError { path: path.clone(), line, message: "trailing escape" } }
+            let esc = inner.byte(i + 1)
+            if esc == 34 { out.push_byte(34) }
+            else if esc == 92 { out.push_byte(92) }
+            else if esc == 110 { out.push_byte(10) }
+            else if esc == 116 { out.push_byte(9) }
+            else { fail .SyntaxError { path: path.clone(), line, message: "unsupported escape" } }
+            i = i + 2
+        } else if b == 34 {
+            fail .SyntaxError { path: path.clone(), line, message: "unexpected quote in string" }
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.finish()
+}
+
+priv fn apply_colour_key(mut c: ColourTokens, key: str, val: str, line: u64) fails { DesignError } {
+    let hex = require_colour_val(val, line)?
+    if key == "bg" { c.bg = hex }
+    else if key == "surface" { c.surface = hex }
+    else if key == "surface_alt" { c.surface_alt = hex }
+    else if key == "text" { c.text = hex }
+    else if key == "text_muted" { c.text_muted = hex }
+    else if key == "accent" { c.accent = hex }
+    else if key == "accent_ink" { c.accent_ink = hex }
+    else if key == "border" { c.border = hex }
+    else { fail .UnknownKey { section: "colours", key: key.clone(), line } }
+}
+
+priv fn apply_type_key(mut t: TypeTokens, key: str, move val: str, line: u64) fails { DesignError } {
+    require_css_val("typography", key, val, line)?
+    if key == "font_heading" { t.font_heading = val }
+    else if key == "font_body" { t.font_body = val }
+    else if key == "font_mono" { t.font_mono = val }
+    else if key == "scale_base" { t.scale_base = val }
+    else if key == "scale_ratio" { t.scale_ratio = val }
+    else { fail .UnknownKey { section: "typography", key: key.clone(), line } }
+}
+
+priv fn apply_spacing_key(mut s: SpacingTokens, key: str, move val: str, line: u64) fails { DesignError } {
+    require_css_val("spacing", key, val, line)?
+    if key == "unit" { s.unit = val }
+    else if key == "radius_sm" { s.radius_sm = val }
+    else if key == "radius_md" { s.radius_md = val }
+    else if key == "radius_lg" { s.radius_lg = val }
+    else if key == "container_max" { s.container_max = val }
+    else { fail .UnknownKey { section: "spacing", key: key.clone(), line } }
+}
+
+priv fn apply_motion_key(mut m: MotionTokens, key: str, move val: str, line: u64) fails { DesignError } {
+    require_css_val("motion", key, val, line)?
+    if key == "duration_fast" { m.duration_fast = val }
+    else if key == "duration_base" { m.duration_base = val }
+    else if key == "easing" { m.easing = val }
+    else { fail .UnknownKey { section: "motion", key: key.clone(), line } }
+}
+
+priv fn apply_token_entry(mut tokens: TokenSet, section: str, key: str, move val: str, line: u64) fails { DesignError } {
+    if section == "meta" {
+        if key == "name" {
+            require_css_val("meta", key, val, line)?
+            tokens.name = val
+        } else { fail .UnknownKey { section: "meta", key: key.clone(), line } }
+    } else if section == "colours" || section == "colors" {
+        apply_colour_key(mut tokens.colours, key, val, line)?
+    } else if section == "typography" {
+        apply_type_key(mut tokens.typography, key, move val, line)?
+    } else if section == "spacing" {
+        apply_spacing_key(mut tokens.spacing, key, move val, line)?
+    } else if section == "motion" {
+        apply_motion_key(mut tokens.motion, key, move val, line)?
+    } else {
+        fail .UnknownSection { section: section.clone(), line }
+    }
+}
+
+priv fn is_valid_token_section(s: str) -> bool {
+    s == "meta" || s == "colours" || s == "colors" || s == "typography" || s == "spacing" || s == "motion"
+}
+
+priv fn slice_utf8(raw: str, lo: u64, hi: u64, line: u64) -> str fails { DesignError } {
+    try { std.text.from_utf8_slice(raw[lo..hi])? } catch {
+        _ => fail .SyntaxError { path: "tokens.toml", line, message: "invalid UTF-8" }
+    }
+}
+
+/// Applies a `tokens.toml` document onto `base`, failing closed on invalid syntax, keys, or colours.
+pub fn apply_tokens_override(base: TokenSet, toml_text: str) -> TokenSet fails { DesignError } {
+    let tokens = base.clone()
+    let seen_keys = Set.new<str>()
+    let section = ""
+    let line_num: u64 = 0
+    for raw_line in std.text.lines(toml_text) {
+        line_num = line_num + 1
+        let trimmed = std.text.trim(strip_toml_comment(raw_line))
+        if trimmed.is_empty() { continue }
+        if trimmed.byte(0) == 91 {
+            if trimmed.byte(trimmed.len() - 1) != 93 {
+                fail .SyntaxError { path: "tokens.toml", line: line_num, message: "unterminated section header" }
+            }
+            let header = std.text.trim(slice_utf8(trimmed, 1, trimmed.len() - 1, line_num)?)
+            if !is_valid_token_section(header) { fail .UnknownSection { section: header, line: line_num } }
+            section = header
+            continue
+        }
+        if section.is_empty() { fail .SyntaxError { path: "tokens.toml", line: line_num, message: "key-value outside section" } }
+        let eq = std.text.find_byte_in(trimmed, 0, trimmed.len(), 61)
+        if eq >= trimmed.len() { fail .SyntaxError { path: "tokens.toml", line: line_num, message: "expected '='" } }
+        let key = std.text.trim(slice_utf8(trimmed, 0, eq, line_num)?)
+        let raw_val = std.text.trim(slice_utf8(trimmed, eq + 1, trimmed.len(), line_num)?)
+        if key.is_empty() { fail .SyntaxError { path: "tokens.toml", line: line_num, message: "empty key" } }
+        let norm_sec = if section == "colors" { "colours" } else { section.clone() }
+        if !seen_keys.insert("${norm_sec}:${key}") { fail .DuplicateKey { section: norm_sec, key, line: line_num } }
+        apply_token_entry(mut tokens, norm_sec, key, move parse_quoted_str(raw_val, "tokens.toml", line_num)?, line_num)?
+    }
+    tokens
+}
+
+/// Parses a standalone `tokens.toml` document layered over the accessible PulpCMS defaults.
+pub fn parse_tokens_toml(toml_text: str) -> TokenSet fails { DesignError } {
+    apply_tokens_override(TokenSet {}, toml_text)?
+}
+
+/// Applies named palette presets and font overrides from a resolved `pulpcms.config.DesignSystem`.
+pub fn apply_design_system_defaults(base: TokenSet, ds: pulpcms.config.DesignSystem) -> TokenSet {
+    let out = base.clone()
+    let pal = std.text.ascii_lower_str(std.text.trim(ds.palette))
+    if pal == "indigo" { out.colours.accent = "#4338ca"; out.colours.accent_ink = "#ffffff"; out.colours.surface = "#f5f7ff" }
+    else if pal == "slate" { out.colours.accent = "#0f172a"; out.colours.accent_ink = "#f8fafc"; out.colours.surface = "#f1f5f9" }
+    else if pal == "forest" { out.colours.accent = "#166534"; out.colours.accent_ink = "#ffffff"; out.colours.surface = "#f0fdf4" }
+    else if pal == "warm" { out.colours.bg = "#fffdf8"; out.colours.surface = "#faf3e6"; out.colours.accent = "#9a3412"; out.colours.accent_ink = "#ffffff" }
+    if !ds.font_heading.is_empty() && is_safe_css_value(ds.font_heading) { out.typography.font_heading = ds.font_heading.clone() }
+    if !ds.font_body.is_empty() && is_safe_css_value(ds.font_body) { out.typography.font_body = ds.font_body.clone() }
+    out
+}
+
+priv fn push_var_decl(mut out: std.text.Builder, name: str, value: str) {
+    out.push_str("  ${pulp_var(name)}: ${value};\n")
+}
+
+/// Serialises a `TokenSet` into deterministic `:root` CSS custom property declarations.
+pub fn tokens_to_css(tokens: TokenSet) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(":root {\n")
+    push_var_decl(mut out, "bg", tokens.colours.bg)
+    push_var_decl(mut out, "surface", tokens.colours.surface)
+    push_var_decl(mut out, "surface-alt", tokens.colours.surface_alt)
+    push_var_decl(mut out, "text", tokens.colours.text)
+    push_var_decl(mut out, "text-muted", tokens.colours.text_muted)
+    push_var_decl(mut out, "accent", tokens.colours.accent)
+    push_var_decl(mut out, "accent-ink", tokens.colours.accent_ink)
+    push_var_decl(mut out, "border", tokens.colours.border)
+    push_var_decl(mut out, "font-heading", tokens.typography.font_heading)
+    push_var_decl(mut out, "font-body", tokens.typography.font_body)
+    push_var_decl(mut out, "font-mono", tokens.typography.font_mono)
+    push_var_decl(mut out, "scale-base", tokens.typography.scale_base)
+    push_var_decl(mut out, "scale-ratio", tokens.typography.scale_ratio)
+    push_var_decl(mut out, "space-unit", tokens.spacing.unit)
+    push_var_decl(mut out, "radius-sm", tokens.spacing.radius_sm)
+    push_var_decl(mut out, "radius-md", tokens.spacing.radius_md)
+    push_var_decl(mut out, "radius-lg", tokens.spacing.radius_lg)
+    push_var_decl(mut out, "container-max", tokens.spacing.container_max)
+    push_var_decl(mut out, "duration-fast", tokens.motion.duration_fast)
+    push_var_decl(mut out, "duration-base", tokens.motion.duration_base)
+    push_var_decl(mut out, "easing", tokens.motion.easing)
+    out.push_str("}\n")
+    out.finish()
+}
+
+/// Escapes a string value for safe embedding inside a `<script type="application/ld+json">` payload.
+pub fn escape_json_ld(value: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 34 { out.push_str("\\\"") }
+        else if b == 92 { out.push_str("\\\\") }
+        else if b == 60 { out.push_str("\\u003c") }
+        else if b == 62 { out.push_str("\\u003e") }
+        else if b == 38 { out.push_str("\\u0026") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b == 9 { out.push_str("\\t") }
+        else if b < 32 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, std.enc.Case.Lower)
+        } else if b == 226 && i + 2 < value.len() && value.byte(i + 1) == 128 && value.byte(i + 2) == 168 {
+            out.push_str("\\u2028")
+            i = i + 2
+        } else if b == 226 && i + 2 < value.len() && value.byte(i + 1) == 128 && value.byte(i + 2) == 169 {
+            out.push_str("\\u2029")
+            i = i + 2
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.finish()
+}

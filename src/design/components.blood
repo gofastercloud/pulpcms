@@ -1,0 +1,389 @@
+namespace pulpcms.design
+
+/// First-party PulpCMS UI component catalogue slots.
+@derive(Copy, Eq, Show)
+pub enum ComponentKind {
+    Hero,
+    Nav,
+    Bento,
+    Cards,
+    Prose,
+    Code,
+    Pricing,
+    Faq,
+    Footer,
+    MediaStage,
+    ReleaseTable,
+}
+
+/// Returns the canonical slot identifier for a built-in component kind.
+pub fn component_slot_name(kind: ComponentKind) -> str {
+    match kind {
+        .Hero => "hero",
+        .Nav => "nav",
+        .Bento => "bento",
+        .Cards => "cards",
+        .Prose => "prose",
+        .Code => "code",
+        .Pricing => "pricing",
+        .Faq => "faq",
+        .Footer => "footer",
+        .MediaStage => "media_stage",
+        .ReleaseTable => "release_table",
+    }
+}
+
+/// Parses a canonical component slot name, returning `.None` if unrecognised.
+pub fn parse_component_slot(name: str) -> Option<ComponentKind> {
+    match std.text.ascii_lower_str(std.text.trim(name)) {
+        "hero" => .Some(.Hero),
+        "nav" => .Some(.Nav),
+        "bento" => .Some(.Bento),
+        "cards" => .Some(.Cards),
+        "prose" => .Some(.Prose),
+        "code" => .Some(.Code),
+        "pricing" => .Some(.Pricing),
+        "faq" => .Some(.Faq),
+        "footer" => .Some(.Footer),
+        "media_stage" => .Some(.MediaStage),
+        "release_table" => .Some(.ReleaseTable),
+        _ => .None,
+    }
+}
+
+/// Optional per-site custom component override registry.
+@derive(Eq, Show)
+pub struct ComponentRegistry {
+    overrides: Map<str, str> = Map.new(),
+}
+
+/// Creates an empty component override registry.
+pub fn new_registry() -> ComponentRegistry {
+    ComponentRegistry { overrides: Map.new() }
+}
+
+/// Registers a custom HTML template for a known component slot; fails closed on unknown slots.
+pub fn register_custom(mut reg: ComponentRegistry, slot: str, template_html: str) fails { DesignError } {
+    let .Some(kind) = parse_component_slot(slot) else {
+        fail .UnknownComponent { name: slot.clone() }
+    }
+    reg.overrides.insert(component_slot_name(kind), template_html.clone())
+}
+
+/// Substitutes `{{key}}` placeholders with HTML-escaped variable values.
+priv fn interpolate_escaped(template: str, vars: Map<str, str>) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    while i < template.len() {
+        if template.byte(i) == 123 && i + 1 < template.len() && template.byte(i + 1) == 123 {
+            let close = try { std.text.find_from(template, "}}", i + 2)? } catch { _ => template.len() }
+            if close < template.len() {
+                let raw_key = try { std.text.from_utf8_slice(template[i + 2..close])? } catch { _ => "" }
+                let key = std.text.trim(raw_key)
+                let val = vars.get(key) ?? ""
+                out.push_str(esc(val))
+                i = close + 2
+                continue
+            }
+        }
+        out.push_byte(template.byte(i))
+        i = i + 1
+    }
+    out.finish()
+}
+
+/// Resolves a component slot, applying any registered custom template or falling back to `default_html`.
+pub fn resolve_component(reg: ComponentRegistry, slot: str, default_html: str, vars: Map<str, str>) -> str fails { DesignError } {
+    let .Some(kind) = parse_component_slot(slot) else {
+        fail .UnknownComponent { name: slot.clone() }
+    }
+    let key = component_slot_name(kind)
+    let custom = try { reg.overrides.get(key)? } catch {
+        _ => return default_html.clone()
+    }
+    interpolate_escaped(custom, vars)
+}
+
+priv fn esc(text: str) -> str {
+    pulpcms.content.escape_html(text)
+}
+
+priv fn safe_uri(url: str) -> str {
+    let t = std.text.trim(url)
+    let lower = std.text.ascii_lower_str(t)
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) < 32 { return "" }
+        i = i + 1
+    }
+    if lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:") || lower.starts_with("file:") {
+        return ""
+    }
+    esc(t)
+}
+
+/// Properties for the `hero` banner component.
+@derive(Eq, Show)
+pub struct HeroProps {
+    eyebrow: str = "",
+    heading: str,
+    lead: str,
+    cta_label: str = "",
+    cta_href: str = "",
+}
+
+/// Renders a semantic hero section with escaped text and safe CTA URI handling.
+pub fn render_hero(p: HeroProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<section class=\"pulp-hero\">\n")
+    if !p.eyebrow.is_empty() { out.push_str("  <p class=\"pulp-eyebrow\">${esc(p.eyebrow)}</p>\n") }
+    out.push_str("  <h1>${esc(p.heading)}</h1>\n")
+    out.push_str("  <p class=\"pulp-lead\">${esc(p.lead)}</p>\n")
+    if !p.cta_label.is_empty() && !p.cta_href.is_empty() {
+        out.push_str("  <a class=\"pulp-btn\" href=\"${safe_uri(p.cta_href)}\">${esc(p.cta_label)}</a>\n")
+    }
+    out.push_str("</section>\n")
+    out.finish()
+}
+
+/// Single link entry in the `nav` component.
+@derive(Eq, Show)
+pub struct NavItem { label: str, href: str, current: bool = false }
+
+/// Properties for the `nav` landmark component.
+@derive(Eq, Show)
+pub struct NavProps { brand: str, brand_href: str = "/", items: Vec<NavItem> = Vec.new() }
+
+/// Renders a semantic primary navigation landmark.
+pub fn render_nav(p: NavProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<nav class=\"pulp-nav\" aria-label=\"Primary\">\n")
+    out.push_str("  <a class=\"pulp-brand\" href=\"${safe_uri(p.brand_href)}\">${esc(p.brand)}</a>\n  <ul>\n")
+    for item in p.items {
+        let aria = if item.current { " aria-current=\"page\"" } else { "" }
+        out.push_str("    <li><a href=\"${safe_uri(item.href)}\"${aria}>${esc(item.label)}</a></li>\n")
+    }
+    out.push_str("  </ul>\n</nav>\n")
+    out.finish()
+}
+
+/// Single tile within a `bento` grid layout.
+@derive(Eq, Show)
+pub struct BentoItem { title: str, body: str, span: u8 = 1 }
+
+/// Properties for the `bento` feature grid component.
+@derive(Eq, Show)
+pub struct BentoProps { heading: str = "", items: Vec<BentoItem> = Vec.new() }
+
+/// Renders a responsive bento grid section using CSS data-span attributes.
+pub fn render_bento(p: BentoProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<section class=\"pulp-bento\">\n")
+    if !p.heading.is_empty() { out.push_str("  <h2>${esc(p.heading)}</h2>\n") }
+    out.push_str("  <div class=\"pulp-bento-grid\">\n")
+    for item in p.items {
+        let span = if item.span > 2 { 2 } else if item.span == 0 { 1 } else { item.span }
+        out.push_str("    <article class=\"pulp-bento-tile\" data-span=\"${span}\"><h3>${esc(item.title)}</h3><p>${esc(item.body)}</p></article>\n")
+    }
+    out.push_str("  </div>\n</section>\n")
+    out.finish()
+}
+
+/// Single entry within a `cards` collection.
+@derive(Eq, Show)
+pub struct CardItem { title: str, summary: str, href: str = "", tag: str = "" }
+
+/// Properties for the `cards` collection component.
+@derive(Eq, Show)
+pub struct CardsProps { heading: str = "", items: Vec<CardItem> = Vec.new() }
+
+/// Renders a semantic grid of linked or static article cards.
+pub fn render_cards(p: CardsProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<section class=\"pulp-cards\">\n")
+    if !p.heading.is_empty() { out.push_str("  <h2>${esc(p.heading)}</h2>\n") }
+    out.push_str("  <div class=\"pulp-card-grid\">\n")
+    for card in p.items {
+        out.push_str("    <article class=\"pulp-card\">\n")
+        if !card.tag.is_empty() { out.push_str("      <span class=\"pulp-tag\">${esc(card.tag)}</span>\n") }
+        let title_html = if card.href.is_empty() { esc(card.title) } else { "<a href=\"${safe_uri(card.href)}\">${esc(card.title)}</a>" }
+        out.push_str("      <h3>${title_html}</h3>\n")
+        out.push_str("      <p>${esc(card.summary)}</p>\n    </article>\n")
+    }
+    out.push_str("  </div>\n</section>\n")
+    out.finish()
+}
+
+/// Properties for the `prose` editorial reading column.
+/// `html_body` must already be sanitised/rendered HTML (e.g. from `pulpcms.content.render_markdown`);
+/// plain text should be passed via `text_body` so it is escaped automatically.
+@derive(Eq, Show)
+pub struct ProseProps { title: str = "", text_body: str = "", html_body: str = "" }
+
+/// Renders a semantic editorial prose article block.
+pub fn render_prose(p: ProseProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<article class=\"pulp-prose\">\n")
+    if !p.title.is_empty() { out.push_str("  <h2>${esc(p.title)}</h2>\n") }
+    if !p.html_body.is_empty() {
+        out.push_str("  ${p.html_body}\n")
+    } else if !p.text_body.is_empty() {
+        out.push_str("  <p>${esc(p.text_body)}</p>\n")
+    }
+    out.push_str("</article>\n")
+    out.finish()
+}
+
+/// Properties for the `code` block figure component.
+@derive(Eq, Show)
+pub struct CodeProps { language: str = "", caption: str = "", source: str }
+
+/// Renders a semantic figure containing an escaped code block.
+pub fn render_code(p: CodeProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<figure class=\"pulp-code\">\n")
+    if !p.caption.is_empty() { out.push_str("  <figcaption>${esc(p.caption)}</figcaption>\n") }
+    let cls = if p.language.is_empty() { "" } else { " class=\"language-${esc(p.language)}\"" }
+    out.push_str("  <pre><code${cls}>${esc(p.source)}</code></pre>\n</figure>\n")
+    out.finish()
+}
+
+/// Single plan tier in the `pricing` component.
+@derive(Eq, Show)
+pub struct PricingTier {
+    name: str,
+    price: str,
+    period: str = "month",
+    features: Vec<str> = Vec.new(),
+    cta_label: str = "",
+    cta_href: str = "",
+    highlighted: bool = false,
+}
+
+/// Properties for the `pricing` comparison section.
+@derive(Eq, Show)
+pub struct PricingProps { heading: str = "", tiers: Vec<PricingTier> = Vec.new() }
+
+/// Renders a semantic pricing tier comparison section.
+pub fn render_pricing(p: PricingProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<section class=\"pulp-pricing\">\n")
+    if !p.heading.is_empty() { out.push_str("  <h2>${esc(p.heading)}</h2>\n") }
+    out.push_str("  <div class=\"pulp-pricing-grid\">\n")
+    for tier in p.tiers {
+        let hi = if tier.highlighted { " data-highlighted=\"true\"" } else { "" }
+        out.push_str("    <article class=\"pulp-tier\"${hi}>\n      <h3>${esc(tier.name)}</h3>\n")
+        out.push_str("      <p class=\"pulp-price\"><strong>${esc(tier.price)}</strong> <span>/ ${esc(tier.period)}</span></p>\n      <ul>\n")
+        for feat in tier.features { out.push_str("        <li>${esc(feat)}</li>\n") }
+        out.push_str("      </ul>\n")
+        if !tier.cta_label.is_empty() && !tier.cta_href.is_empty() {
+            out.push_str("      <a class=\"pulp-btn\" href=\"${safe_uri(tier.cta_href)}\">${esc(tier.cta_label)}</a>\n")
+        }
+        out.push_str("    </article>\n")
+    }
+    out.push_str("  </div>\n</section>\n")
+    out.finish()
+}
+
+/// Single question/answer item in the `faq` accordion component.
+@derive(Eq, Show)
+pub struct FaqItem { question: str, answer: str }
+
+/// Properties for the zero-JS `faq` section built with `<details>`/`<summary>`.
+@derive(Eq, Show)
+pub struct FaqProps { heading: str = "", items: Vec<FaqItem> = Vec.new() }
+
+/// Renders an accessible FAQ list using native HTML disclosure elements.
+pub fn render_faq(p: FaqProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<section class=\"pulp-faq\">\n")
+    if !p.heading.is_empty() { out.push_str("  <h2>${esc(p.heading)}</h2>\n") }
+    for item in p.items {
+        out.push_str("  <details><summary>${esc(item.question)}</summary><p>${esc(item.answer)}</p></details>\n")
+    }
+    out.push_str("</section>\n")
+    out.finish()
+}
+
+/// Single link entry in the `footer` component.
+@derive(Eq, Show)
+pub struct FooterLink { label: str, href: str }
+
+/// Properties for the `footer` landmark component.
+@derive(Eq, Show)
+pub struct FooterProps { copyright: str, links: Vec<FooterLink> = Vec.new() }
+
+/// Renders a semantic page footer with escaped notice and safe links.
+pub fn render_footer(p: FooterProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<footer class=\"pulp-footer\">\n  <p>${esc(p.copyright)}</p>\n")
+    if !p.links.is_empty() {
+        out.push_str("  <ul>\n")
+        for link in p.links { out.push_str("    <li><a href=\"${safe_uri(link.href)}\">${esc(link.label)}</a></li>\n") }
+        out.push_str("  </ul>\n")
+    }
+    out.push_str("</footer>\n")
+    out.finish()
+}
+
+/// Properties for the `media_stage` editorial image showcase.
+@derive(Eq, Show)
+pub struct MediaStageProps { src: str, alt: str, caption: str = "", width: u64 = 0, height: u64 = 0 }
+
+/// Renders a semantic media stage figure with mandatory escaped `alt` text and optional dimensions.
+pub fn render_media_stage(p: MediaStageProps) -> str {
+    let dims = if p.width > 0 && p.height > 0 { " width=\"${p.width}\" height=\"${p.height}\"" } else { "" }
+    let out = std.text.Builder.new()
+    out.push_str("<figure class=\"pulp-media-stage\">\n")
+    out.push_str("  <img src=\"${safe_uri(p.src)}\" alt=\"${esc(p.alt)}\"${dims} loading=\"lazy\" />\n")
+    if !p.caption.is_empty() { out.push_str("  <figcaption>${esc(p.caption)}</figcaption>\n") }
+    out.push_str("</figure>\n")
+    out.finish()
+}
+
+/// Single release artefact row for the `release_table` component.
+@derive(Eq, Show)
+pub struct ReleaseRow { version: str, date: str, notes: str, artefact_href: str = "", checksum: str = "" }
+
+/// Properties for the `release_table` component.
+@derive(Eq, Show)
+pub struct ReleaseTableProps { caption: str = "Releases", rows: Vec<ReleaseRow> = Vec.new() }
+
+/// Renders an accessible HTML table of release versions, dates, notes, and artefacts.
+pub fn render_release_table(p: ReleaseTableProps) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<table class=\"pulp-release-table\">\n  <caption>${esc(p.caption)}</caption>\n")
+    out.push_str("  <thead><tr><th scope=\"col\">Version</th><th scope=\"col\">Date</th><th scope=\"col\">Notes</th><th scope=\"col\">Artefact</th></tr></thead>\n  <tbody>\n")
+    for row in p.rows {
+        let art = if row.artefact_href.is_empty() { esc(row.checksum) } else { "<a href=\"${safe_uri(row.artefact_href)}\">${esc(if row.checksum.is_empty() { "Download" } else { row.checksum })}</a>" }
+        out.push_str("    <tr><td>${esc(row.version)}</td><td>${esc(row.date)}</td><td>${esc(row.notes)}</td><td>${art}</td></tr>\n")
+    }
+    out.push_str("  </tbody>\n</table>\n")
+    out.finish()
+}
+
+/// Emits a safely escaped JSON-LD payload for a `WebPage` schema object.
+pub fn render_webpage_json_ld(title: str, description: str, url: str) -> str {
+    let t = escape_json_ld(title)
+    let d = escape_json_ld(description)
+    let u = escape_json_ld(url)
+    "{\"@context\":\"https://schema.org\",\"@type\":\"WebPage\",\"name\":\"${t}\",\"description\":\"${d}\",\"url\":\"${u}\"}"
+}
+
+/// Renders a complete semantic HTML5 page shell with CSS custom properties and zero runtime JS.
+pub fn render_page_shell(title: str, lang: str, tokens: TokenSet, body_html: str, json_ld: str) -> str {
+    let out = std.text.Builder.new()
+    let bg_v = "var(${pulp_var("bg")})"
+    let fg_v = "var(${pulp_var("text")})"
+    let font_v = "var(${pulp_var("font-body")})"
+    out.push_str("<!doctype html>\n<html lang=\"${esc(lang)}\">\n<head>\n")
+    out.push_str("  <meta charset=\"utf-8\" />\n")
+    out.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n")
+    out.push_str("  <title>${esc(title)}</title>\n")
+    out.push_str("  <style>\n${tokens_to_css(tokens)}body { margin: 0; background: ${bg_v}; color: ${fg_v}; font-family: ${font_v}; }\n  </style>\n")
+    if !json_ld.is_empty() {
+        out.push_str("  <script type=\"application/ld+json\">${json_ld}</script>\n")
+    }
+    out.push_str("</head>\n<body>\n<main>\n${body_html}</main>\n</body>\n</html>\n")
+    out.finish()
+}

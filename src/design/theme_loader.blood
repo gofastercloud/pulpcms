@@ -1,0 +1,257 @@
+namespace pulpcms.design
+
+/// Structured metadata and editorial guidance parsed from `DESIGN.md`.
+@derive(Eq, Show)
+pub struct DesignSpec {
+    name: str = "",
+    summary: str = "",
+    tone: str = "",
+    palette: str = "",
+    font_heading: str = "",
+    font_body: str = "",
+    components: Vec<str> = Vec.new(),
+    body: str = "",
+}
+
+/// Resolved theme bundle combining design tokens, `DESIGN.md` guidance, and custom component overrides.
+@derive(Eq, Show)
+pub struct LoadedTheme {
+    theme_id: str,
+    tokens: TokenSet,
+    design_spec: DesignSpec,
+    registry: ComponentRegistry,
+}
+
+priv fn join_rel(base: str, child: str) -> str {
+    let b = std.text.trim_end(base)
+    let c = std.text.trim(child)
+    if b.is_empty() || b == "." { return c }
+    if c.is_empty() || c == "." { return b }
+    let clean = try { std.text.strip_suffix(b, "/")? } catch { _ => b }
+    "${clean}/${c}"
+}
+
+priv fn require_safe_path(path: str) fails { DesignError } {
+    if !pulpcms.content.is_safe_rel_path(path) {
+        fail .UnsafePath { path: path.clone() }
+    }
+}
+
+priv fn ensure_no_symlink(path: str) -> bool needs { std.sys.Fs } fails { DesignError } {
+    let kind_opt: Option<std.sys.FileKind> = try {
+        let info = std.sys.Fs.lstat(path)?
+        .Some(info.kind)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "lstat failed" }
+    }
+    match kind_opt {
+        .None => false,
+        .Some(std.sys.FileKind.Symlink) => fail .SymlinkRefused { path: path.clone() },
+        .Some(_) => true,
+    }
+}
+
+priv fn ensure_safe_chain(root: str, rel_path: str) -> bool needs { std.sys.Fs } fails { DesignError } {
+    require_safe_path(root)?
+    if !rel_path.is_empty() { require_safe_path(rel_path)? }
+    let full_target = join_rel(root, rel_path)
+    if !ensure_no_symlink(root)? { return false }
+    if rel_path.is_empty() { return true }
+    let seg_start: u64 = 0
+    while seg_start < rel_path.len() {
+        let seg_end = std.text.find_byte_in(rel_path, seg_start, rel_path.len(), 47)
+        let prefix = try { std.text.from_utf8_slice(rel_path[0..seg_end])? } catch {
+            _ => fail .UnsafePath { path: rel_path.clone() }
+        }
+        if !ensure_no_symlink(join_rel(root, prefix))? { return false }
+        if seg_end == rel_path.len() { break }
+        seg_start = seg_end + 1
+    }
+    ensure_no_symlink(full_target)?
+}
+
+priv fn read_safe_text(root: str, rel_path: str) -> Option<str> needs { std.sys.Fs } fails { DesignError } {
+    if !ensure_safe_chain(root, rel_path)? { return .None }
+    let full = join_rel(root, rel_path)
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { .. } => fail .IoError { path: full, message: "failed to read file" }
+        std.Malformed { .. } => fail .SyntaxError { path: full, line: 0, message: "invalid UTF-8" }
+    }
+    .Some(text)
+}
+
+priv fn parse_inline_list(raw: str) -> Vec<str> {
+    let inner = std.text.trim(raw)
+    if inner.len() >= 2 && inner.byte(0) == 91 && inner.byte(inner.len() - 1) == 93 {
+        inner = try { std.text.from_utf8_slice(inner[1..inner.len() - 1])? } catch { _ => "" }
+    }
+    let out = Vec.new<str>()
+    for item in std.text.split(inner, ",") {
+        let t = std.text.trim(item)
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn apply_spec_field(mut spec: DesignSpec, key: str, move val: str, line: u64) fails { DesignError } {
+    if key == "name" { spec.name = val }
+    else if key == "summary" { spec.summary = val }
+    else if key == "tone" { spec.tone = val }
+    else if key == "palette" { spec.palette = val }
+    else if key == "font_heading" { spec.font_heading = val }
+    else if key == "font_body" { spec.font_body = val }
+    else if key == "components" { spec.components = parse_inline_list(val) }
+    else { fail .UnknownKey { section: "DESIGN.md", key: key.clone(), line } }
+}
+
+/// Parses a `DESIGN.md` document with optional `---` frontmatter metadata and Markdown body.
+/// Fails closed on unterminated headers, duplicate keys, or unknown metadata fields.
+pub fn parse_design_md(markdown: str) -> DesignSpec fails { DesignError } {
+    let spec = DesignSpec {}
+    let lines = std.text.lines(markdown)
+    if lines.is_empty() || std.text.trim(lines[0]) != "---" {
+        spec.body = markdown.clone()
+        return spec
+    }
+    let seen = Set.new<str>()
+    let closed = false
+    let body_start: u64 = 0
+    let idx: u64 = 1
+    while idx < lines.len() {
+        let line = std.text.trim(lines[idx])
+        if line == "---" {
+            closed = true
+            body_start = idx + 1
+            break
+        }
+        if !line.is_empty() && line.byte(0) != 35 {
+            let colon = std.text.find_byte_in(line, 0, line.len(), 58)
+            if colon >= line.len() {
+                fail .SyntaxError { path: "DESIGN.md", line: idx + 1, message: "expected ':'" }
+            }
+            let key = std.text.trim(try { std.text.from_utf8_slice(line[0..colon])? } catch {
+                _ => fail .SyntaxError { path: "DESIGN.md", line: idx + 1, message: "invalid UTF-8" }
+            })
+            let val = std.text.trim(try { std.text.from_utf8_slice(line[colon + 1..line.len()])? } catch {
+                _ => fail .SyntaxError { path: "DESIGN.md", line: idx + 1, message: "invalid UTF-8" }
+            })
+            if key.is_empty() {
+                fail .SyntaxError { path: "DESIGN.md", line: idx + 1, message: "empty key" }
+            }
+            if !seen.insert(key.clone()) {
+                fail .DuplicateKey { section: "DESIGN.md", key, line: idx + 1 }
+            }
+            apply_spec_field(mut spec, key, move val, idx + 1)?
+        }
+        idx = idx + 1
+    }
+    if !closed {
+        fail .SyntaxError { path: "DESIGN.md", line: 1, message: "unterminated DESIGN.md frontmatter" }
+    }
+    let body = std.text.Builder.new()
+    let b: u64 = body_start
+    while b < lines.len() {
+        body.push_line(lines[b])
+        b = b + 1
+    }
+    spec.body = body.finish()
+    spec
+}
+
+priv fn apply_spec_defaults(base: TokenSet, spec: DesignSpec) -> TokenSet {
+    let ds = pulpcms.config.DesignSystem {
+        palette: spec.palette.clone(),
+        font_heading: spec.font_heading.clone(),
+        font_body: spec.font_body.clone(),
+    }
+    apply_design_system_defaults(base, ds)
+}
+
+/// Loads `tokens.toml` and optional `DESIGN.md` from `theme_dir`, refusing symlinks and unsafe paths.
+pub fn load_theme(theme_dir: str, tokens_file: str, design_file: str) -> LoadedTheme needs { std.sys.Fs } fails { DesignError } {
+    let .Some(tokens_raw) = read_safe_text(theme_dir, tokens_file)? else {
+        fail .MissingFile { path: join_rel(theme_dir, tokens_file) }
+    }
+    let spec = DesignSpec {}
+    if !design_file.is_empty() {
+        let .Some(design_raw) = read_safe_text(theme_dir, design_file)? else {
+            fail .MissingFile { path: join_rel(theme_dir, design_file) }
+        }
+        spec = parse_design_md(design_raw)?
+    }
+    let with_spec = apply_spec_defaults(TokenSet {}, spec)
+    let tokens = apply_tokens_override(with_spec, tokens_raw)?
+    let theme_id = if !spec.name.is_empty() { spec.name.clone() } else { tokens.name.clone() }
+    LoadedTheme { theme_id, tokens, design_spec: spec, registry: new_registry() }
+}
+
+/// Loads a custom component HTML template into `reg`, failing closed on unsafe paths or missing files.
+pub fn load_custom_component(mut reg: ComponentRegistry, components_dir: str, slot: str, rel_file: str) needs { std.sys.Fs } fails { DesignError } {
+    let .Some(html) = read_safe_text(components_dir, rel_file)? else {
+        fail .MissingCustomComponent { slot: slot.clone(), path: join_rel(components_dir, rel_file) }
+    }
+    register_custom(mut reg, slot, html)?
+}
+
+priv fn load_slot_overrides(mut reg: ComponentRegistry, components_dir: str) needs { std.sys.Fs } fails { DesignError } {
+    if components_dir.is_empty() { return () }
+    if !ensure_safe_chain(components_dir, "")? { return () }
+    let slots = ["hero", "nav", "bento", "cards", "prose", "code", "pricing", "faq", "footer", "media_stage", "release_table"]
+    for slot in slots {
+        let rel = "${slot}.html"
+        let .Some(html) = read_safe_text(components_dir, rel)? else { continue }
+        register_custom(mut reg, slot, html)?
+    }
+}
+
+/// Resolves the effective `LoadedTheme` for `site_id` across shared defaults, manifest overrides,
+/// optional per-site `tokens.toml` overrides, and optional custom component templates.
+pub fn resolve_site_theme(
+    manifest: pulpcms.config.Manifest,
+    site_id: str,
+    shared_dir: str,
+    site_override_dir: str,
+) -> LoadedTheme needs { std.sys.Fs } fails { DesignError } {
+    let ds = try { pulpcms.config.resolve_design(manifest, site_id)? } catch {
+        _ => fail .UnknownSite { id: site_id.clone() }
+    }
+    let tokens = TokenSet {}
+    let spec = DesignSpec {}
+    if !shared_dir.is_empty() {
+        let .Some(design_raw) = read_safe_text(shared_dir, "DESIGN.md")? else {
+            let .Some(tok_raw) = read_safe_text(shared_dir, "tokens.toml")? else {
+                fail .MissingFile { path: join_rel(shared_dir, "tokens.toml") }
+            }
+            tokens = apply_tokens_override(tokens, tok_raw)?
+            return finish_site_theme(ds, tokens, spec, site_override_dir)?
+        }
+        spec = parse_design_md(design_raw)?
+        tokens = apply_spec_defaults(tokens, spec)
+        let .Some(tok_raw) = read_safe_text(shared_dir, "tokens.toml")? else {
+            fail .MissingFile { path: join_rel(shared_dir, "tokens.toml") }
+        }
+        tokens = apply_tokens_override(tokens, tok_raw)?
+    }
+    finish_site_theme(ds, tokens, spec, site_override_dir)?
+}
+
+priv fn finish_site_theme(
+    ds: pulpcms.config.DesignSystem,
+    base_tokens: TokenSet,
+    spec: DesignSpec,
+    site_override_dir: str,
+) -> LoadedTheme needs { std.sys.Fs } fails { DesignError } {
+    let tokens = apply_design_system_defaults(base_tokens, ds)
+    if !site_override_dir.is_empty() {
+        let .Some(ov_raw) = read_safe_text(site_override_dir, "tokens.toml")? else {
+            fail .MissingFile { path: join_rel(site_override_dir, "tokens.toml") }
+        }
+        tokens = apply_tokens_override(tokens, ov_raw)?
+    }
+    let reg = new_registry()
+    load_slot_overrides(mut reg, ds.components_dir)?
+    let theme_id = if !ds.theme.is_empty() { ds.theme.clone() } else if !spec.name.is_empty() { spec.name.clone() } else { tokens.name.clone() }
+    LoadedTheme { theme_id, tokens, design_spec: spec.clone(), registry: reg }
+}

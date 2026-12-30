@@ -1,0 +1,298 @@
+namespace pulpcms.design
+
+test "parses tokens.toml and emits CSS custom properties" {
+    let raw = r##"
+# Shared editorial design tokens
+[meta]
+name = "editorial"
+
+[colours]
+bg = "#fffdf8"
+surface = "#f5f0e6"
+text = "#111827"
+accent = "#9a3412"
+accent_ink = "#ffffff"
+
+[typography]
+font_heading = "Instrument Serif, serif"
+font_body = "Inter, sans-serif"
+font_mono = "JetBrains Mono, monospace"
+
+[spacing]
+radius_md = "0.75rem"
+container_max = "68rem"
+
+[motion]
+duration_fast = "100ms"
+easing = "ease-out"
+"##
+    let tokens = parse_tokens_toml(raw)?
+    assert(tokens.name == "editorial")
+    assert(tokens.colours.bg == "#fffdf8")
+    assert(tokens.colours.accent == "#9a3412")
+    assert(tokens.typography.font_heading == "Instrument Serif, serif")
+    assert(tokens.spacing.radius_md == "0.75rem")
+    assert(tokens.motion.duration_fast == "100ms")
+
+    let css = tokens_to_css(tokens)
+    assert(css.contains(":root {"))
+    assert(css.contains("${pulp_var("bg")}: #fffdf8;"))
+    assert(css.contains("${pulp_var("accent")}: #9a3412;"))
+    assert(css.contains("${pulp_var("font-heading")}: Instrument Serif, serif;"))
+    assert(css.contains("${pulp_var("container-max")}: 68rem;"))
+    assert(css.contains("${pulp_var("easing")}: ease-out;"))
+}
+
+test "computes hex parsing luminance and WCAG contrast ratios" {
+    let white = parse_hex_colour("#fff")?
+    let black = parse_hex_colour("#000000")?
+    assert(white == Rgb { r: 255, g: 255, b: 255 })
+    assert(black == Rgb { r: 0, g: 0, b: 0 })
+
+    let lw = relative_luminance(white)
+    let lb = relative_luminance(black)
+    assert(lw > 0.99 && lw <= 1.0)
+    assert(lb == 0.0)
+
+    let ratio = contrast_ratio(black, white)
+    assert(ratio > 20.9 && ratio <= 21.01)
+    assert(meets_wcag_aa("#0f172a", "#ffffff", false)? == true)
+    assert(meets_wcag_aa("#cbd5e1", "#ffffff", false)? == false)
+
+    let bad = try { let _ = parse_hex_colour("blue")?; Rgb { r: 0, g: 0, b: 0 } } catch { e => {
+        assert(e is DesignError.InvalidColour { value: "blue", .. })
+        Rgb { r: 1, g: 2, b: 3 }
+    }}
+    assert(bad == Rgb { r: 1, g: 2, b: 3 })
+}
+
+test "rejects malformed tokens.toml sections keys duplicates colours and CSS injection" {
+    let e_sec = try { let _ = parse_tokens_toml("[bogus]\na = \"1\"")?; TokenSet {} } catch { e => {
+        assert(e is DesignError.UnknownSection { section: "bogus", line: 1 })
+        TokenSet { name: "err_sec" }
+    }}
+    assert(e_sec.name == "err_sec")
+
+    let e_key = try { let _ = parse_tokens_toml("[colours]\nneon = \"#00ff00\"")?; TokenSet {} } catch { e => {
+        assert(e is DesignError.UnknownKey { section: "colours", key: "neon", line: 2 })
+        TokenSet { name: "err_key" }
+    }}
+    assert(e_key.name == "err_key")
+
+    let e_dup = try { let _ = parse_tokens_toml("[colours]\nbg = \"#fff\"\nbg = \"#000\"")?; TokenSet {} } catch { e => {
+        assert(e is DesignError.DuplicateKey { section: "colours", key: "bg", line: 3 })
+        TokenSet { name: "err_dup" }
+    }}
+    assert(e_dup.name == "err_dup")
+
+    let e_col = try { let _ = parse_tokens_toml("[colours]\naccent = \"#12345\"")?; TokenSet {} } catch { e => {
+        assert(e is DesignError.InvalidColour { value: "#12345", line: 2 })
+        TokenSet { name: "err_col" }
+    }}
+    assert(e_col.name == "err_col")
+
+    let e_inj = try { let _ = parse_tokens_toml("[typography]\nfont_body = \"Inter; } body { display: none\"")?; TokenSet {} } catch { e => {
+        assert(e is DesignError.InvalidValue { section: "typography", key: "font_body", .. })
+        TokenSet { name: "err_inj" }
+    }}
+    assert(e_inj.name == "err_inj")
+
+    let e_syn = try { let _ = parse_tokens_toml("[meta]\nname \"missing-eq\"")?; TokenSet {} } catch { e => {
+        assert(e is DesignError.SyntaxError { path: "tokens.toml", line: 2, .. })
+        TokenSet { name: "err_syn" }
+    }}
+    assert(e_syn.name == "err_syn")
+}
+
+test "parses DESIGN.md metadata and rejects invalid headers" {
+    let md = r#"---
+name: editorial-system
+summary: Calm editorial layout
+tone: crisp
+palette: warm
+font_heading: Instrument Serif
+font_body: Inter
+components: [hero, nav, prose, footer]
+---
+# Editorial Design System
+
+Use generous whitespace and high-contrast ink.
+"#
+    let spec = parse_design_md(md)?
+    assert(spec.name == "editorial-system")
+    assert(spec.palette == "warm")
+    assert(spec.font_heading == "Instrument Serif")
+    assert(spec.components.len() == 4)
+    assert(spec.components[0] == "hero")
+    assert(spec.components[3] == "footer")
+    assert(spec.body.contains("# Editorial Design System"))
+
+    let e_unterm = try { let _ = parse_design_md("---\nname: broken\n")?; DesignSpec {} } catch { e => {
+        assert(e is DesignError.SyntaxError { path: "DESIGN.md", .. })
+        DesignSpec { name: "err_unterm" }
+    }}
+    assert(e_unterm.name == "err_unterm")
+
+    let e_unk = try { let _ = parse_design_md("---\nunknown: x\n---\nBody")?; DesignSpec {} } catch { e => {
+        assert(e is DesignError.UnknownKey { section: "DESIGN.md", key: "unknown", .. })
+        DesignSpec { name: "err_unk" }
+    }}
+    assert(e_unk.name == "err_unk")
+}
+
+test "renders all eleven 1P Blood UI components semantically" {
+    let hero = render_hero(HeroProps { eyebrow: "New", heading: "PulpCMS", lead: "Static Git CMS", cta_label: "Docs", cta_href: "/docs" })
+    assert(hero.contains("<section class=\"pulp-hero\">") && hero.contains("<h1>PulpCMS</h1>") && hero.contains("href=\"/docs\""))
+
+    let nav = render_nav(NavProps { brand: "Pulp", items: [NavItem { label: "Home", href: "/", current: true }] })
+    assert(nav.contains("<nav class=\"pulp-nav\"") && nav.contains("aria-current=\"page\""))
+
+    let bento = render_bento(BentoProps { heading: "Features", items: [BentoItem { title: "Fast", body: "Zero JS", span: 2 }] })
+    assert(bento.contains("<section class=\"pulp-bento\">") && bento.contains("data-span=\"2\""))
+
+    let cards = render_cards(CardsProps { heading: "Posts", items: [CardItem { title: "Alpha", summary: "Summary", href: "/alpha", tag: "news" }] })
+    assert(cards.contains("<article class=\"pulp-card\">") && cards.contains("href=\"/alpha\""))
+
+    let prose = render_prose(ProseProps { title: "Notes", text_body: "Plain <safe> prose" })
+    assert(prose.contains("<article class=\"pulp-prose\">") && prose.contains("&lt;safe&gt;"))
+
+    let code = render_code(CodeProps { language: "blood", caption: "Example", source: "let x = \"<a>\"" })
+    assert(code.contains("<figcaption>Example</figcaption>") && code.contains("language-blood") && code.contains("&lt;a&gt;"))
+
+    let pricing = render_pricing(PricingProps {
+        heading: "Plans",
+        tiers: [PricingTier { name: "MIT", price: "$0", features: ["Unlimited sites"], cta_label: "Start", cta_href: "/start", highlighted: true }],
+    })
+    assert(pricing.contains("data-highlighted=\"true\"") && pricing.contains("<li>Unlimited sites</li>"))
+
+    let faq = render_faq(FaqProps { heading: "FAQ", items: [FaqItem { question: "DB?", answer: "None." }] })
+    assert(faq.contains("<details><summary>DB?</summary><p>None.</p></details>"))
+
+    let footer = render_footer(FooterProps { copyright: "MIT Licence", links: [FooterLink { label: "Repo", href: "https://bordersquirrel.example" }] })
+    assert(footer.contains("<footer class=\"pulp-footer\">") && footer.contains("MIT Licence"))
+
+    let media = render_media_stage(MediaStageProps { src: "assets/hero.png", alt: "Hero banner", caption: "Stage", width: 1200, height: 630 })
+    assert(media.contains("width=\"1200\" height=\"630\"") && media.contains("alt=\"Hero banner\""))
+
+    let table = render_release_table(ReleaseTableProps {
+        rows: [ReleaseRow { version: "0.1.0", date: "2026-12-30", notes: "Initial", artefact_href: "/dl/0.1.0", checksum: "sha256:abc" }],
+    })
+    assert(table.contains("<table class=\"pulp-release-table\">") && table.contains("sha256:abc"))
+}
+
+test "escapes HTML attributes neutralises unsafe URIs and guards JSON-LD" {
+    let hero = render_hero(HeroProps {
+        heading: "Bad \"<script>\"",
+        lead: "Safe & sound",
+        cta_label: "Click",
+        cta_href: "javascript:alert(1)",
+    })
+    assert(!hero.contains("<script>"))
+    assert(hero.contains("&lt;script&gt;"))
+    assert(hero.contains("href=\"\""))
+
+    let json_ld = render_webpage_json_ld("A </script><script>x", "Desc & \"quote\"", "https://bordersquirrel.example")
+    assert(!json_ld.contains("</script>"))
+    assert(json_ld.contains("\\u003c/script\\u003e"))
+    assert(json_ld.contains("\\u0026"))
+
+    let shell = render_page_shell("Home & Docs", "en-AU", TokenSet {}, hero, json_ld)
+    assert(shell.contains("<!doctype html>"))
+    assert(shell.contains("<html lang=\"en-AU\">"))
+    assert(shell.contains("<title>Home &amp; Docs</title>"))
+    assert(shell.contains("<script type=\"application/ld+json\">"))
+    assert(!shell.contains("<script src="))
+}
+
+test "supports custom component seam and rejects unknown slots" {
+    let reg = new_registry()
+    register_custom(mut reg, "hero", "<header class=\"custom-hero\">{{heading}}</header>")?
+    let vars = Map.new<str, str>()
+    vars.insert("heading", "Hello <Team>")
+    let rendered = resolve_component(reg, "hero", "<section>default</section>", vars)?
+    assert(rendered == "<header class=\"custom-hero\">Hello &lt;Team&gt;</header>")
+
+    let fallback = resolve_component(reg, "footer", "<footer>default</footer>", vars)?
+    assert(fallback == "<footer>default</footer>")
+
+    let e_unk = try {
+        register_custom(mut reg, "carousel", "<div />")?
+        DesignError.UnknownComponent { name: "none" }
+    } catch { e => e }
+    assert(e_unk == DesignError.UnknownComponent { name: "carousel" })
+}
+
+test "resolves shared and per-site themes and refuses unsafe paths hermetically" {
+    let manifest_raw = r#"
+[design]
+theme = "editorial"
+palette = "slate"
+font_heading = "Instrument Serif"
+font_body = "Inter"
+
+[sites.main]
+title = "Main"
+base_url = "https://bordersquirrel.example"
+
+[sites.docs]
+title = "Docs"
+base_url = "https://docs.bordersquirrel.example"
+
+[sites.docs.design]
+theme = "technical"
+palette = "indigo"
+components_dir = "custom_docs"
+"#
+    let manifest = pulpcms.config.parse_manifest(manifest_raw)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("theme/shared")?
+        std.sys.Fs.make_dir_all("theme/docs")?
+        std.sys.Fs.make_dir_all("custom_docs")?
+        std.sys.write_text("theme/shared/tokens.toml", "[colours]\nbg = \"#fdfdfd\"\naccent = \"#334155\"\n")?
+        std.sys.write_text("theme/shared/DESIGN.md", "---\nname: shared-editorial\npalette: warm\n---\n# Shared\n")?
+        std.sys.write_text("theme/docs/tokens.toml", "[colours]\naccent = \"#4f46e5\"\n")?
+        std.sys.write_text("custom_docs/hero.html", "<section class=\"docs-hero\">{{heading}}</section>")?
+
+        let main_theme = resolve_site_theme(manifest, "main", "theme/shared", "")?
+        assert(main_theme.theme_id == "editorial")
+        assert(main_theme.tokens.colours.bg == "#fdfdfd")
+        assert(main_theme.tokens.colours.accent == "#0f172a")
+        assert(main_theme.tokens.typography.font_heading == "Instrument Serif")
+
+        let docs_theme = resolve_site_theme(manifest, "docs", "theme/shared", "theme/docs")?
+        assert(docs_theme.theme_id == "technical")
+        assert(docs_theme.tokens.colours.accent == "#4f46e5")
+        let vars = Map.new<str, str>()
+        vars.insert("heading", "API Reference")
+        let docs_hero = resolve_component(docs_theme.registry, "hero", "<section>fallback</section>", vars)?
+        assert(docs_hero == "<section class=\"docs-hero\">API Reference</section>")
+
+        let direct = load_theme("theme/shared", "tokens.toml", "DESIGN.md")?
+        assert(direct.theme_id == "shared-editorial")
+        assert(direct.tokens.colours.accent == "#334155")
+
+        let e_site = try { let _ = resolve_site_theme(manifest, "ghost", "theme/shared", "")?; DesignError.MissingFile { path: "" } } catch {
+            e => { assert(e == DesignError.UnknownSite { id: "ghost" }); e }
+        }
+        assert(e_site == DesignError.UnknownSite { id: "ghost" })
+
+        let e_trav = try { let _ = load_theme("../outside", "tokens.toml", "")?; DesignError.MissingFile { path: "" } } catch {
+            e => { assert(e == DesignError.UnsafePath { path: "../outside" }); e }
+        }
+        assert(e_trav == DesignError.UnsafePath { path: "../outside" })
+
+        let e_miss = try {
+            let reg = new_registry()
+            load_custom_component(mut reg, "custom_docs", "nav", "missing.html")?
+            DesignError.UnknownComponent { name: "" }
+        } catch { e => e }
+        assert(e_miss == DesignError.MissingCustomComponent { slot: "nav", path: "custom_docs/missing.html" })
+
+        std.sys.Fs.make_dir_all("sym_theme")?
+        std.sys.Fs.symlink("../theme/shared/tokens.toml", "sym_theme/tokens.toml")?
+        let e_sym = try { let _ = load_theme("sym_theme", "tokens.toml", "")?; DesignError.MissingFile { path: "" } } catch {
+            e => { assert(e == DesignError.SymlinkRefused { path: "sym_theme/tokens.toml" }); e }
+        }
+        assert(e_sym == DesignError.SymlinkRefused { path: "sym_theme/tokens.toml" })
+    }
+}
