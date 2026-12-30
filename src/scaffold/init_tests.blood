@@ -1,0 +1,250 @@
+namespace pulpcms.scaffold
+
+priv layer RepoSrcCwdFs: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == "." { "/repo/src" } else { std.sys.Fs.resolve(path)? }
+    }
+    ..
+}
+
+priv layer OtherCwdFs: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == "." { "/other" } else { std.sys.Fs.resolve(path)? }
+    }
+    ..
+}
+
+test "parses init CLI arguments and rejects invalid or unsafe inputs" {
+    let cf = parse_init_args(["my-site"])?
+    assert(cf.target_dir == "my-site")
+    assert(!cf.multi_site)
+    assert(cf.deploy == ScaffoldDeployTarget.Cloudflare)
+
+    let multi_gh = parse_init_args(["/tmp/docs-hub", "--multi-site", "--deploy", "gh-pages"])?
+    assert(multi_gh.target_dir == "/tmp/docs-hub")
+    assert(multi_gh.multi_site)
+    assert(multi_gh.deploy == ScaffoldDeployTarget.GhPages)
+
+    let eq_cf = parse_init_args(["--deploy=cloudflare", "portal"])?
+    assert(eq_cf.target_dir == "portal")
+    assert(eq_cf.deploy == ScaffoldDeployTarget.Cloudflare)
+
+    let dot_ok = parse_init_args(["."])?
+    assert(dot_ok.target_dir == ".")
+
+    let e_missing = try { let _ = parse_init_args([])?; InitError.UnsafePath { path: "" } } catch { e => e }
+    assert(e_missing is InitError.InvalidArg { .. })
+
+    let e_extra = try { let _ = parse_init_args(["a", "b"])?; InitError.UnsafePath { path: "" } } catch { e => e }
+    assert(e_extra is InitError.InvalidArg { .. })
+
+    let e_flag = try { let _ = parse_init_args(["site", "--bogus"])?; InitError.UnsafePath { path: "" } } catch { e => e }
+    assert(e_flag is InitError.InvalidArg { .. })
+
+    let e_deploy_miss = try { let _ = parse_init_args(["site", "--deploy"])?; InitError.UnsafePath { path: "" } } catch { e => e }
+    assert(e_deploy_miss is InitError.InvalidArg { .. })
+
+    let e_deploy_bad = try { let _ = parse_init_args(["site", "--deploy", "vercel"])?; InitError.UnsafePath { path: "" } } catch { e => e }
+    assert(e_deploy_bad is InitError.InvalidArg { .. })
+
+    let e_trav = try { let _ = parse_init_args(["../escape"])?; InitError.InvalidArg { message: "" } } catch { e => e }
+    assert(e_trav == InitError.UnsafePath { path: "../escape" })
+
+    let e_bs = try { let _ = parse_init_args(["a\\b"])?; InitError.InvalidArg { message: "" } } catch { e => e }
+    assert(e_bs == InitError.UnsafePath { path: "a\\b" })
+}
+
+test "scaffolds single-site Cloudflare repository validated by repo parsers on MemFs" {
+    provide { std.sys.MemFs } {
+        let opts = InitOptions { target_dir: "/work/acme-web", multi_site: false, deploy: .Cloudflare }
+        let plan = init_site(opts)?
+        assert(plan.project_name == "acme-web")
+        assert(plan.slugs.len() == 1 && plan.slugs[0] == "main")
+        assert(plan.files.len() == 7)
+
+        let pulp_toml = std.sys.Fs.read_text("/work/acme-web/pulp.toml")?
+        let manifest = pulpcms.config.parse_manifest(pulp_toml)?
+        assert(manifest.workspace.name == "acme-web")
+        assert(manifest.sites.len() == 1)
+        assert(manifest.sites[0].id == "main")
+        assert(manifest.sites[0].deploy_target == pulpcms.config.DeployTarget.CloudflarePages)
+        assert(manifest.sites[0].content_dir == "sites/main/content")
+        assert(manifest.sites[0].assets_dir == "sites/main/assets")
+
+        let tokens_raw = std.sys.Fs.read_text("/work/acme-web/design/tokens.toml")?
+        let tokens = pulpcms.design.parse_tokens_toml(tokens_raw)?
+        assert(tokens.colours.bg == "#ffffff")
+        assert(pulpcms.design.meets_wcag_aa(tokens.colours.text, tokens.colours.bg, false)?)
+
+        let design_raw = std.sys.Fs.read_text("/work/acme-web/design/DESIGN.md")?
+        let spec = pulpcms.design.parse_design_md(design_raw)?
+        assert(spec.name == "default")
+        assert(spec.palette == "slate")
+
+        let index_raw = std.sys.Fs.read_text("/work/acme-web/sites/main/content/index.md")?
+        let doc = pulpcms.content.parse_frontmatter(index_raw)?
+        assert(doc.frontmatter.slug == "index")
+        assert(doc.frontmatter.status == pulpcms.content.ContentStatus.Published)
+
+        assert(std.sys.Fs.exists("/work/acme-web/sites/main/assets/.gitkeep")?)
+        let gitignore = std.sys.Fs.read_text("/work/acme-web/.gitignore")?
+        assert(gitignore.contains("dist/") && gitignore.contains(".pulpcms/"))
+
+        let wrangler = std.sys.Fs.read_text("/work/acme-web/deploy/cloudflare/wrangler.jsonc")?
+        assert(wrangler.contains("\"name\": \"acme-web\""))
+        assert(wrangler.contains("\"directory\": \"../../dist\""))
+        assert(!std.sys.Fs.exists("/work/acme-web/.github/workflows/pulpcms-pages.yml")?)
+    }
+}
+
+test "scaffolds multi-site GitHub Pages repository with separate site outputs" {
+    provide { std.sys.MemFs } {
+        let opts = InitOptions { target_dir: "/work/multi-hub", multi_site: true, deploy: .GhPages }
+        let plan = init_site(opts)?
+        assert(plan.multi_site)
+        assert(plan.slugs.len() == 2)
+        assert(plan.slugs[0] == "main" && plan.slugs[1] == "docs")
+        assert(plan.files.len() == 9)
+
+        let pulp_toml = std.sys.Fs.read_text("/work/multi-hub/pulp.toml")?
+        let manifest = pulpcms.config.parse_manifest(pulp_toml)?
+        assert(manifest.sites.len() == 2)
+        assert(manifest.sites[0].id == "main" && manifest.sites[0].output_dir == "dist/main")
+        assert(manifest.sites[1].id == "docs" && manifest.sites[1].output_dir == "dist/docs")
+        assert(manifest.sites[0].deploy_target == pulpcms.config.DeployTarget.GitHubPages)
+        assert(manifest.sites[1].deploy_target == pulpcms.config.DeployTarget.GitHubPages)
+
+        let docs_md = std.sys.Fs.read_text("/work/multi-hub/sites/docs/content/index.md")?
+        let parsed = pulpcms.content.parse_frontmatter(docs_md)?
+        assert(parsed.frontmatter.title == "multi-hub docs")
+        assert(std.sys.Fs.exists("/work/multi-hub/sites/docs/assets/.gitkeep")?)
+
+        let wf = std.sys.Fs.read_text("/work/multi-hub/.github/workflows/pulpcms-pages.yml")?
+        assert(wf.contains("actions/upload-pages-artifact@v3"))
+        assert(wf.contains("actions/deploy-pages@v4"))
+        assert(wf.contains("pulpcms gate"))
+        assert(!std.sys.Fs.exists("/work/multi-hub/deploy/cloudflare/wrangler.jsonc")?)
+    }
+}
+
+test "refuses scaffolding inside engine repo including subdir cwd regression" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/src/nested")?
+        std.sys.write_text("/repo/package.blood", "Package {\n    name: \"bordersquirrel_pulpcms\"\n}\n")?
+
+        let e_root = try {
+            let _ = init_site(InitOptions { target_dir: "/repo" })?
+            InitError.InvalidArg { message: "" }
+        } catch { e => e }
+        assert(e_root == InitError.InsideEngineRepo { marker_path: "/repo/package.blood" })
+        assert(!std.sys.Fs.exists("/repo/pulp.toml")?)
+
+        let e_abs_sub = try {
+            let _ = init_site(InitOptions { target_dir: "/repo/src/nested" })?
+            InitError.InvalidArg { message: "" }
+        } catch { e => e }
+        assert(e_abs_sub == InitError.InsideEngineRepo { marker_path: "/repo/package.blood" })
+        assert(!std.sys.Fs.exists("/repo/src/nested/pulp.toml")?)
+
+        provide { RepoSrcCwdFs } {
+            // Regression: `pulpcms init .` run from inside `src/` resolves cwd and walks all parent ancestors.
+            let e_cwd_dot = try {
+                let _ = init_site(InitOptions { target_dir: "." })?
+                InitError.InvalidArg { message: "" }
+            } catch { e => e }
+            assert(e_cwd_dot == InitError.InsideEngineRepo { marker_path: "/repo/package.blood" })
+            assert(!std.sys.Fs.exists("/repo/src/pulp.toml")?)
+
+            // Regression: `pulpcms init my-site` run from inside `src/` also fails closed.
+            let e_cwd_rel = try {
+                let _ = init_site(InitOptions { target_dir: "my-site" })?
+                InitError.InvalidArg { message: "" }
+            } catch { e => e }
+            assert(e_cwd_rel == InitError.InsideEngineRepo { marker_path: "/repo/package.blood" })
+            assert(!std.sys.Fs.exists("/repo/src/my-site/pulp.toml")?)
+        }
+
+        // Unrelated package.blood in a separate repo must not block scaffolding.
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.write_text("/other/package.blood", "Package {\n    name: \"unrelated_app\"\n}\n")?
+        provide { OtherCwdFs } {
+            let ok = init_site(InitOptions { target_dir: "content-site" })?
+            assert(ok.project_name == "content-site")
+            assert(std.sys.Fs.exists("/other/content-site/pulp.toml")?)
+        }
+
+        // Symlink pointing into the engine repo is caught by both the guard and init_site.
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.symlink("/repo/src", "/tmp/engine-link")?
+        let e_sym_guard = try {
+            guard_not_engine_repo("/tmp/engine-link")?
+            InitError.InvalidArg { message: "" }
+        } catch { e => e }
+        assert(e_sym_guard == InitError.InsideEngineRepo { marker_path: "/repo/package.blood" })
+    }
+}
+
+test "refuses symlinked paths populated targets and reports CLI exit codes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/sandbox/real")?
+        std.sys.Fs.symlink("/sandbox/real", "/sandbox/sym-target")?
+        let e_sym = try {
+            let _ = init_site(InitOptions { target_dir: "/sandbox/sym-target" })?
+            InitError.InvalidArg { message: "" }
+        } catch { e => e }
+        assert(e_sym == InitError.SymlinkRefused { path: "/sandbox/sym-target" })
+
+        std.sys.Fs.make_dir_all("/sandbox/nested/real-design")?
+        std.sys.Fs.symlink("/sandbox/nested/real-design", "/sandbox/nested/design")?
+        let e_sym_child = try {
+            let _ = init_site(InitOptions { target_dir: "/sandbox/nested" })?
+            InitError.InvalidArg { message: "" }
+        } catch { e => e }
+        assert(e_sym_child == InitError.SymlinkRefused { path: "/sandbox/nested/design" })
+        assert(!std.sys.Fs.exists("/sandbox/nested/pulp.toml")?)
+
+        // Already-populated target fails before writing any sibling scaffold file.
+        std.sys.Fs.make_dir_all("/sandbox/existing")?
+        std.sys.write_text("/sandbox/existing/.gitignore", "keep\n")?
+        let e_pop = try {
+            let _ = init_site(InitOptions { target_dir: "/sandbox/existing" })?
+            InitError.InvalidArg { message: "" }
+        } catch { e => e }
+        assert(e_pop == InitError.TargetAlreadyPopulated { path: "/sandbox/existing/.gitignore" })
+        assert(!std.sys.Fs.exists("/sandbox/existing/pulp.toml")?)
+        assert(std.sys.Fs.read_text("/sandbox/existing/.gitignore")? == "keep\n")
+
+        // CLI handler exit codes: 0 success, 1 guard failure, 2 invalid args.
+        assert(run_init_command(["/sandbox/cli-ok"]) == 0)
+        assert(std.sys.Fs.exists("/sandbox/cli-ok/pulp.toml")?)
+        assert(run_init_command(["/sandbox/cli-ok"]) == 1)
+        assert(run_init_command(["--deploy", "invalid", "/sandbox/cli-bad"]) == 2)
+    }
+}
+
+test "produces deterministic plans and rejects invalid slug overrides" {
+    let opts = InitOptions {
+        target_dir: "/work/demo",
+        multi_site: true,
+        deploy: .Cloudflare,
+        project_name: "Demo Site!",
+        site_slugs: ["home", "blog"],
+    }
+    let p1 = plan_init(opts)?
+    let p2 = plan_init(opts)?
+    assert(p1 == p2)
+    assert(p1.project_name == "demo-site")
+    assert(p1.slugs[0] == "home" && p1.slugs[1] == "blog")
+
+    let e_dup = try {
+        let _ = plan_init(InitOptions { target_dir: "/work/x", site_slugs: ["a", "a"] })?
+        InitError.UnsafePath { path: "" }
+    } catch { e => e }
+    assert(e_dup is InitError.InvalidArg { .. })
+
+    let e_bad_slug = try {
+        let _ = plan_init(InitOptions { target_dir: "/work/x", site_slugs: ["Bad Slug"] })?
+        InitError.UnsafePath { path: "" }
+    } catch { e => e }
+    assert(e_bad_slug is InitError.InvalidArg { .. })
+}
