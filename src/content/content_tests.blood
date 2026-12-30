@@ -1,0 +1,224 @@
+namespace pulpcms.content
+
+test "parses TOML frontmatter with required and optional fields" {
+    let doc = r#"+++
+title = "Hello BorderSquirrel"
+slug = "posts/hello"
+date = "2026-12-30"
+status = "published"
+description = "First post"
+author = "Alex"
+tags = ["blood", "cms"]
+canonical_url = "https://bordersquirrel.example/posts/hello"
+og_image = "images/hero.png"
+template = "article"
+locale = "en-AU"
+# trailing comment
++++
+# Welcome
+
+Body copy here.
+"#
+    let parsed = parse_frontmatter(doc)?
+    assert(parsed.frontmatter.format == FrontmatterFormat.Toml)
+    assert(parsed.frontmatter.title == "Hello BorderSquirrel")
+    assert(parsed.frontmatter.slug == "posts/hello")
+    assert(parsed.frontmatter.date == "2026-12-30")
+    assert(parsed.frontmatter.status == ContentStatus.Published)
+    assert(parsed.frontmatter.description == "First post")
+    assert(parsed.frontmatter.author == "Alex")
+    assert(parsed.frontmatter.tags.len() == 2)
+    assert(parsed.frontmatter.tags[0] == "blood")
+    assert(parsed.frontmatter.tags[1] == "cms")
+    assert(parsed.frontmatter.og_image == "images/hero.png")
+    assert(parsed.frontmatter.template == "article")
+    assert(parsed.frontmatter.locale == "en-AU")
+    assert(parsed.body.starts_with("# Welcome"))
+}
+
+test "parses YAML frontmatter with inline and block tag lists" {
+    let inline_doc = r#"---
+title: Release Notes
+slug: release-notes
+date: "2026-12-30T10:15:30+11:00"
+status: review
+tags: [release, 'v0-1', "static"]
+---
+Ready for review.
+"#
+    let p1 = parse_frontmatter(inline_doc)?
+    assert(p1.frontmatter.format == FrontmatterFormat.Yaml)
+    assert(p1.frontmatter.title == "Release Notes")
+    assert(p1.frontmatter.status == ContentStatus.Review)
+    assert(p1.frontmatter.tags.len() == 3)
+    assert(p1.frontmatter.tags[0] == "release")
+    assert(p1.frontmatter.tags[1] == "v0-1")
+    assert(p1.frontmatter.tags[2] == "static")
+
+    let block_doc = r#"---
+title: Draft Post
+slug: draft-post
+date: 2024-02-29T00:00:00Z
+status: draft
+tags:
+  - alpha
+  - beta
+---
+Work in progress.
+"#
+    let p2 = parse_frontmatter(block_doc)?
+    assert(p2.frontmatter.status == ContentStatus.Draft)
+    assert(p2.frontmatter.tags.len() == 2)
+    assert(p2.frontmatter.tags[0] == "alpha")
+    assert(p2.frontmatter.tags[1] == "beta")
+    assert(p2.body.starts_with("Work in progress."))
+}
+
+test "rejects missing unterminated duplicate unknown and invalid frontmatter" {
+    let e_missing = try { let _ = parse_frontmatter("# No header")?; ContentError.MissingField { field: "" } } catch { e => e }
+    assert(e_missing == ContentError.MissingFrontmatter)
+
+    let e_unterm = try { let _ = parse_frontmatter("---\ntitle: Oops\n")?; ContentError.MissingFrontmatter } catch { e => e }
+    assert(e_unterm == ContentError.UnterminatedFrontmatter { format: FrontmatterFormat.Yaml })
+
+    let bad_field = "---\ntitle: Ok\nslug: ok\ndate: 2026-12-30\nstatus: draft\nextra: nope\n---\nBody"
+    let e_unknown = try { let _ = parse_frontmatter(bad_field)?; ContentError.MissingFrontmatter } catch { e => e }
+    assert(e_unknown is ContentError.UnknownField { field: "extra", .. })
+
+    let dup_field = "---\ntitle: A\ntitle: B\nslug: ok\ndate: 2026-12-30\nstatus: draft\n---\nBody"
+    let e_dup = try { let _ = parse_frontmatter(dup_field)?; ContentError.MissingFrontmatter } catch { e => e }
+    assert(e_dup is ContentError.DuplicateField { field: "title", .. })
+
+    let missing_slug = "---\ntitle: A\ndate: 2026-12-30\nstatus: draft\n---\nBody"
+    let e_req = try { let _ = parse_frontmatter(missing_slug)?; ContentError.MissingFrontmatter } catch { e => e }
+    assert(e_req == ContentError.MissingField { field: "slug" })
+
+    let bad_date = "---\ntitle: A\nslug: a\ndate: 2026-02-29\nstatus: draft\n---\nBody"
+    let e_date = try { let _ = parse_frontmatter(bad_date)?; ContentError.MissingFrontmatter } catch { e => e }
+    assert(e_date is ContentError.InvalidValue { field: "date", value: "2026-02-29", .. })
+
+    let bad_syntax = "+++\ntitle = unquoted\n+++\nBody"
+    let e_syn = try { let _ = parse_frontmatter(bad_syntax)?; ContentError.MissingFrontmatter } catch { e => e }
+    assert(e_syn is ContentError.SyntaxError { .. })
+
+    let bad_og = "---\ntitle: A\nslug: a\ndate: 2026-12-30\nstatus: draft\nog_image: ../secret.png\n---\nBody"
+    let e_og = try { let _ = parse_frontmatter(bad_og)?; ContentError.MissingFrontmatter } catch { e => e }
+    assert(e_og == ContentError.UnsafePath { path: "../secret.png" })
+}
+
+test "renders CommonMark blocks inlines links images and extracts refs" {
+    let md = r#"# Main Heading
+
+A paragraph with **strong**, *em*, `<code>`, and [Guide](guide.md "Read").
+
+![Hero](images/hero.png "Banner")
+
+> Quoted **text**
+
+- one
+- two
+
+1. first
+2. second
+
+---
+
+```blood
+let x = "<tag>"
+```
+
+Visit <https://bordersquirrel.example>.
+"#
+    let rendered = render_markdown(md)
+    assert(rendered.html.contains("<h1>Main Heading</h1>"))
+    assert(rendered.html.contains("<strong>strong</strong>"))
+    assert(rendered.html.contains("<em>em</em>"))
+    assert(rendered.html.contains("<code>&lt;code&gt;</code>"))
+    assert(rendered.html.contains("<a href=\"guide.md\" title=\"Read\">Guide</a>"))
+    assert(rendered.html.contains("<img src=\"images/hero.png\" alt=\"Hero\" title=\"Banner\" />"))
+    assert(rendered.html.contains("<blockquote>\n<p>Quoted <strong>text</strong></p>\n</blockquote>"))
+    assert(rendered.html.contains("<ul>\n<li>one</li>\n<li>two</li>\n</ul>"))
+    assert(rendered.html.contains("<ol>\n<li>first</li>\n<li>second</li>\n</ol>"))
+    assert(rendered.html.contains("<hr />"))
+    assert(rendered.html.contains("<pre><code class=\"language-blood\">let x = &quot;&lt;tag&gt;&quot;\n</code></pre>"))
+    assert(rendered.html.contains("<a href=\"https://bordersquirrel.example\">https://bordersquirrel.example</a>"))
+    assert(rendered.refs.len() == 3)
+    assert(rendered.refs[0] == ContentRef { kind: .Link, target: "guide.md" })
+    assert(rendered.refs[1] == ContentRef { kind: .Image, target: "images/hero.png" })
+    assert(rendered.refs[2] == ContentRef { kind: .Link, target: "https://bordersquirrel.example" })
+}
+
+test "escapes raw HTML and neutralises unsafe URI schemes" {
+    let escaped = escape_html("<script>alert(\"x\" & 'y')</script>")
+    assert(escaped == "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;")
+
+    let xss = "<script>boom</script> [click](javascript:alert(1)) ![bad](data:text/html,hi)"
+    let rendered = render_markdown(xss)
+    assert(!rendered.html.contains("<script>"))
+    assert(rendered.html.contains("&lt;script&gt;boom&lt;/script&gt;"))
+    assert(rendered.html.contains("<a href=\"\">click</a>"))
+    assert(rendered.html.contains("<img src=\"\" alt=\"bad\" />"))
+}
+
+test "builds validated site graph hermetically on MemFs" {
+    let home = "---\ntitle: Home\nslug: home\ndate: 2026-12-30\nstatus: published\nog_image: hero.png\n---\n# Home\n\nSee [Guide](guide.md) and ![Hero](hero.png).\n"
+    let guide = "+++\ntitle = \"Guide\"\nslug = \"guide\"\ndate = \"2026-12-29\"\nstatus = \"draft\"\n+++\nGuide body.\n"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("content/index.md", home)?
+        std.sys.write_text("content/guide.md", guide)?
+        std.sys.write_text("assets/hero.png", "PNG")?
+
+        let graph = build_site_graph("content", "assets")?
+        assert(node_count(graph) == 2)
+        let .Some(home_node) = find_by_slug(graph, "home") else { assert(false); return () }
+        assert(home_node.frontmatter.title == "Home")
+        assert(home_node.html.contains("<h1>Home</h1>"))
+        let .Some(guide_node) = find_by_path(graph, "guide.md") else { assert(false); return () }
+        assert(guide_node.frontmatter.slug == "guide")
+        let pub_list = published_slugs(graph)
+        assert(pub_list.len() == 1)
+        assert(pub_list[0] == "home")
+
+        let err_missing = try {
+            let _ = build_site_graph("absent", "assets")?
+            ContentError.MissingFrontmatter
+        } catch { e => e }
+        assert(err_missing is ContentError.IoError { path: "absent", .. })
+    }
+}
+
+test "site graph refuses symlinks traversal duplicate slugs and missing targets" {
+    let page_dup_a = "---\ntitle: A\nslug: same\ndate: 2026-12-30\nstatus: published\n---\nA"
+    let page_dup_b = "---\ntitle: B\nslug: same\ndate: 2026-12-30\nstatus: published\n---\nB"
+    let page_missing_img = "---\ntitle: Img\nslug: img\ndate: 2026-12-30\nstatus: published\n---\n![X](missing.png)"
+    let page_trav = "---\ntitle: Trav\nslug: trav\ndate: 2026-12-30\nstatus: published\n---\n[Bad](../secret.md)"
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dup")?
+        std.sys.write_text("dup/a.md", page_dup_a)?
+        std.sys.write_text("dup/b.md", page_dup_b)?
+        let e_dup = try { let _ = build_site_graph("dup", "assets")?; ContentError.MissingFrontmatter } catch { e => e }
+        assert(e_dup is ContentError.DuplicateSlug { slug: "same", .. })
+
+        std.sys.Fs.make_dir_all("miss")?
+        std.sys.write_text("miss/a.md", page_missing_img)?
+        let e_miss = try { let _ = build_site_graph("miss", "assets")?; ContentError.MissingFrontmatter } catch { e => e }
+        assert(e_miss == ContentError.MissingTarget { path: "a.md", target: "missing.png" })
+
+        std.sys.Fs.make_dir_all("trav")?
+        std.sys.write_text("trav/a.md", page_trav)?
+        let e_trav = try { let _ = build_site_graph("trav", "assets")?; ContentError.MissingFrontmatter } catch { e => e }
+        assert(e_trav == ContentError.UnsafePath { path: "../secret.md" })
+
+        std.sys.Fs.make_dir_all("sym")?
+        std.sys.write_text("outside.md", page_dup_a)?
+        std.sys.Fs.symlink("../outside.md", "sym/link.md")?
+        let e_sym = try { let _ = build_site_graph("sym", "assets")?; ContentError.MissingFrontmatter } catch { e => e }
+        assert(e_sym == ContentError.SymlinkRefused { path: "sym/link.md" })
+
+        let e_io = try { let _ = build_site_graph("no_such_dir", "assets")?; ContentError.MissingFrontmatter } catch { e => e }
+        assert(e_io is ContentError.IoError { path: "no_such_dir", .. })
+    }
+}

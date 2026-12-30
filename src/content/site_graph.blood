@@ -1,0 +1,256 @@
+namespace pulpcms.content
+
+/// A parsed and rendered Markdown content node stored in the in-memory site graph.
+@derive(Eq, Show)
+pub struct ContentNode {
+    rel_path: str,
+    frontmatter: Frontmatter,
+    body: str,
+    html: str,
+    refs: Vec<ContentRef>,
+}
+
+/// In-memory site graph holding validated content nodes, slug/path indices, and known assets.
+@derive(Eq, Show)
+pub struct SiteGraph {
+    content_dir: str,
+    assets_dir: str,
+    nodes: Vec<ContentNode>,
+    slug_index: Map<str, u64>,
+    path_index: Map<str, u64>,
+    assets: Set<str>,
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base.is_empty() || base == "." { return child.clone() }
+    if child.is_empty() || child == "." { return base.clone() }
+    if base.ends_with("/") { return "${base}${child}" }
+    "${base}/${child}"
+}
+
+priv fn parent_dir(rel_path: str) -> str {
+    let i = rel_path.len()
+    while i > 0 {
+        i = i - 1
+        if rel_path.byte(i) == 47 {
+            return try { std.text.from_utf8_slice(rel_path[0..i])? } catch { _ => "" }
+        }
+    }
+    ""
+}
+
+priv fn strip_query_and_fragment(target: str) -> str {
+    let i: u64 = 0
+    while i < target.len() {
+        let b = target.byte(i)
+        if b == 35 || b == 63 {
+            return try { std.text.from_utf8_slice(target[0..i])? } catch { _ => target.clone() }
+        }
+        i = i + 1
+    }
+    target.clone()
+}
+
+priv fn strip_leading_dot_slash(path: str) -> str {
+    if path.starts_with("./") && path.len() > 2 {
+        return try { std.text.from_utf8_slice(path[2..path.len()])? } catch { _ => path.clone() }
+    }
+    path.clone()
+}
+
+priv fn verify_no_symlink(path: str) -> bool needs { std.sys.Fs } fails { ContentError } {
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "failed to inspect path" }
+    }
+    if stat.kind == std.sys.FileKind.Symlink { fail .SymlinkRefused { path: path.clone() } }
+    true
+}
+
+priv fn reject_symlink_chain(root: str, rel_path: str) needs { std.sys.Fs } fails { ContentError } {
+    let _ = verify_no_symlink(root)?
+    if rel_path.is_empty() { return () }
+    let seg_start: u64 = 0
+    while seg_start < rel_path.len() {
+        let seg_end = seg_start
+        while seg_end < rel_path.len() && rel_path.byte(seg_end) != 47 { seg_end = seg_end + 1 }
+        let prefix = try { std.text.from_utf8_slice(rel_path[0..seg_end])? } catch {
+            _ => fail .UnsafePath { path: rel_path.clone() }
+        }
+        let _ = verify_no_symlink(join_path(root, prefix))?
+        if seg_end == rel_path.len() { break }
+        seg_start = seg_end + 1
+    }
+}
+
+priv fn collect_files(root: str, rel_dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { ContentError } {
+    reject_symlink_chain(root, rel_dir)?
+    let full_dir = join_path(root, rel_dir)
+    let entries = try { std.sys.Fs.list(full_dir)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: full_dir, message: "failed to list directory" }
+    }
+    for entry in entries {
+        if !is_safe_rel_path(entry.name) { fail .UnsafePath { path: entry.name.clone() } }
+        let entry_rel = join_path(rel_dir, entry.name)
+        let entry_full = join_path(root, entry_rel)
+        if entry.kind == std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: entry_full }
+        } else if entry.kind == std.sys.FileKind.Dir {
+            collect_files(root, entry_rel, mut out)?
+        } else if entry.kind == std.sys.FileKind.File {
+            out.push(entry_rel)
+        } else {
+            fail .UnsafePath { path: entry_full }
+        }
+    }
+}
+
+priv fn is_external_ref(target: str) -> bool {
+    target.is_empty()
+        || target.starts_with("#")
+        || is_http_url(target)
+        || target.starts_with("mailto:")
+}
+
+priv fn validate_safe_target(node_path: str, raw_target: str) -> str fails { ContentError } {
+    let clean = strip_query_and_fragment(raw_target)
+    if clean.is_empty() { return "" }
+    if !is_safe_rel_path(clean) { fail .UnsafePath { path: clean } }
+    let stripped = strip_leading_dot_slash(clean)
+    if stripped.is_empty() { fail .MissingTarget { path: node_path.clone(), target: raw_target.clone() } }
+    stripped
+}
+
+priv fn asset_exists(graph: SiteGraph, node_dir: str, rel_target: str) -> bool {
+    if graph.assets.contains(rel_target) { return true }
+    let local = join_path(node_dir, rel_target)
+    graph.assets.contains(local) || graph.path_index.contains(local)
+}
+
+priv fn link_exists(graph: SiteGraph, node_dir: str, rel_target: str) -> bool {
+    if graph.path_index.contains(rel_target) || graph.assets.contains(rel_target) { return true }
+    let local = join_path(node_dir, rel_target)
+    if graph.path_index.contains(local) || graph.assets.contains(local) { return true }
+    if !rel_target.ends_with(".md") {
+        if graph.path_index.contains("${rel_target}.md") { return true }
+        if graph.path_index.contains("${local}.md") { return true }
+    }
+    false
+}
+
+priv fn validate_node_refs(graph: SiteGraph, node: ContentNode) fails { ContentError } {
+    let node_dir = parent_dir(node.rel_path)
+    if !node.frontmatter.og_image.is_empty() && !is_http_url(node.frontmatter.og_image) {
+        let og = validate_safe_target(node.rel_path, node.frontmatter.og_image)?
+        if !og.is_empty() && !asset_exists(graph, node_dir, og) {
+            fail .MissingTarget { path: node.rel_path.clone(), target: node.frontmatter.og_image.clone() }
+        }
+    }
+    for r in node.refs {
+        if !is_external_ref(r.target) {
+            let clean = validate_safe_target(node.rel_path, r.target)?
+            if !clean.is_empty() {
+                let ok = if r.kind == RefKind.Image {
+                    asset_exists(graph, node_dir, clean)
+                } else {
+                    link_exists(graph, node_dir, clean)
+                }
+                if !ok { fail .MissingTarget { path: node.rel_path.clone(), target: r.target.clone() } }
+            }
+        }
+    }
+}
+
+priv fn load_assets(assets_dir: str) -> Set<str> needs { std.sys.Fs } fails { ContentError } {
+    if !is_safe_rel_path(assets_dir) { fail .UnsafePath { path: assets_dir.clone() } }
+    let assets = Set.new<str>()
+    if !verify_no_symlink(assets_dir)? { return assets }
+    let asset_files = Vec.new<str>()
+    collect_files(assets_dir, "", mut asset_files)?
+    for f in asset_files {
+        let _ = assets.insert(f.clone())
+    }
+    assets
+}
+
+priv fn load_content_node(content_dir: str, rel_path: str) -> ContentNode needs { std.sys.Fs } fails { ContentError } {
+    reject_symlink_chain(content_dir, rel_path)?
+    let full_path = join_path(content_dir, rel_path)
+    let raw = try { std.sys.Fs.read_text(full_path)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: full_path, message: "failed to read content file" }
+        std.Malformed { .. } => fail .SyntaxError { line: 0, message: "invalid UTF-8 in content file" }
+    }
+    let parsed = parse_frontmatter(raw)?
+    let rendered = render_markdown(parsed.body)
+    ContentNode {
+        rel_path: rel_path.clone(),
+        frontmatter: parsed.frontmatter,
+        body: parsed.body,
+        html: rendered.html,
+        refs: rendered.refs,
+    }
+}
+
+/// Builds a validated in-memory site graph from `content_dir` and `assets_dir`.
+/// Refuses symlinks, traversal paths, invalid frontmatter, duplicate slugs, and missing targets.
+pub fn build_site_graph(content_dir: str, assets_dir: str) -> SiteGraph needs { std.sys.Fs } fails { ContentError } {
+    if !is_safe_rel_path(content_dir) { fail .UnsafePath { path: content_dir.clone() } }
+    if !verify_no_symlink(content_dir)? {
+        fail .IoError { path: content_dir.clone(), message: "content directory not found" }
+    }
+    let assets = load_assets(assets_dir)?
+    let content_files = Vec.new<str>()
+    collect_files(content_dir, "", mut content_files)?
+    content_files.sort()
+
+    let nodes = Vec.new<ContentNode>()
+    let slug_index = Map.new<str, u64>()
+    let path_index = Map.new<str, u64>()
+    for rel_path in content_files {
+        if rel_path.ends_with(".md") {
+            let node = load_content_node(content_dir, rel_path)?
+            let slug = node.frontmatter.slug.clone()
+            if slug_index.contains(slug) {
+                fail .DuplicateSlug { slug, path: node.rel_path }
+            }
+            let idx = nodes.len()
+            slug_index.insert(slug, idx)
+            path_index.insert(node.rel_path.clone(), idx)
+            nodes.push(move node)
+        }
+    }
+
+    let graph = SiteGraph { content_dir: content_dir.clone(), assets_dir: assets_dir.clone(), nodes, slug_index, path_index, assets }
+    let i: u64 = 0
+    while i < graph.nodes.len() {
+        validate_node_refs(graph, graph.nodes[i])?
+        i = i + 1
+    }
+    graph
+}
+
+/// Returns the number of content nodes indexed in the graph.
+pub fn node_count(graph: SiteGraph) -> u64 { graph.nodes.len() }
+
+/// Looks up a content node by its unique frontmatter slug.
+pub fn find_by_slug(graph: SiteGraph, slug: str) -> Option<view ContentNode> {
+    let .Some(idx) = graph.slug_index.lookup(slug) else { return .None }
+    graph.nodes.get_view(idx)
+}
+
+/// Looks up a content node by its relative path inside `content_dir`.
+pub fn find_by_path(graph: SiteGraph, rel_path: str) -> Option<view ContentNode> {
+    let .Some(idx) = graph.path_index.lookup(rel_path) else { return .None }
+    graph.nodes.get_view(idx)
+}
+
+/// Returns the slugs of all nodes with `status == Published`, in deterministic path order.
+pub fn published_slugs(graph: SiteGraph) -> Vec<str> {
+    let out = Vec.new<str>()
+    for node in graph.nodes {
+        if node.frontmatter.status == ContentStatus.Published {
+            out.push(node.frontmatter.slug.clone())
+        }
+    }
+    out
+}
