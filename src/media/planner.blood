@@ -1,0 +1,408 @@
+namespace pulpcms.media
+
+/// Declarative image specification declared inside Markdown frontmatter.
+@derive(Eq, Show)
+pub struct ImageSpec {
+    slot: str, slug: str, prompt: str, alt: str,
+    aspect: str = "16:9", format: MediaFormat = .Png, style: str = "",
+    width: u64 = 1200, height: u64 = 630, negative_prompt: str = "",
+}
+
+/// Extracted `DESIGN.md` art-direction constraints injected into every image prompt.
+@derive(Eq, Show)
+pub struct ArtDirection { theme_name: str = "", tone: str = "", palette: str = "", guidance: str = "" }
+
+/// Action chosen by the media planner for a single image specification.
+@derive(Copy, Eq, Show)
+pub enum PlanAction { Generate, Reuse }
+
+/// Single planned image asset ready for reuse or generation via an MCP/provider seam.
+@derive(Eq, Show)
+pub struct PlannedMediaItem {
+    source_path: str, slot: str, slug: str, alt: str, aspect: str, format: MediaFormat,
+    width: u64, height: u64, raw_prompt: str, full_prompt: str, negative_prompt: str,
+    prompt_hash: str, action: PlanAction, target_path: str,
+}
+
+/// Deterministic plan emitted by `pulpcms media plan`.
+@derive(Eq, Show)
+pub struct MediaPlan {
+    site_id: str, assets_dir: str, provider: pulpcms.config.ImageProvider,
+    art_direction: ArtDirection, items: Vec<PlannedMediaItem>,
+    generate_count: u64, reuse_count: u64,
+}
+
+priv fn is_valid_aspect(aspect: str) -> bool {
+    match aspect { "1:1" | "16:9" | "4:3" | "3:2" | "4:5" | "9:16" | "21:9" => true, _ => false }
+}
+
+priv fn strip_outer_quotes(raw: str) -> str {
+    let t = std.text.trim(raw)
+    if t.len() >= 2 {
+        let first = t.byte(0); let last = t.byte(t.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return try { std.text.from_utf8_slice(t[1..t.len() - 1])? } catch { _ => t }
+        }
+    }
+    t
+}
+
+priv fn apply_spec_kv(mut spec: ImageSpec, key: str, val: str, line: u64) fails { MediaError } {
+    if key == "slot" { spec.slot = val.clone() }
+    else if key == "slug" { spec.slug = val.clone() }
+    else if key == "prompt" { spec.prompt = val.clone() }
+    else if key == "alt" { spec.alt = val.clone() }
+    else if key == "aspect" { spec.aspect = val.clone() }
+    else if key == "style" { spec.style = val.clone() }
+    else if key == "negative_prompt" { spec.negative_prompt = val.clone() }
+    else if key == "format" {
+        let .Some(fmt) = parse_media_format(val) else { fail .InvalidSpec { field: "format", value: val.clone(), line } }
+        spec.format = fmt
+    } else if key == "width" {
+        spec.width = try { std.num.parse_u64(val)? } catch { _ => fail .InvalidSpec { field: "width", value: val.clone(), line } }
+    } else if key == "height" {
+        spec.height = try { std.num.parse_u64(val)? } catch { _ => fail .InvalidSpec { field: "height", value: val.clone(), line } }
+    } else { fail .InvalidSpec { field: key.clone(), value: val.clone(), line } }
+}
+
+priv fn validate_image_spec(spec: ImageSpec, source_path: str, line: u64) fails { MediaError } {
+    if std.text.trim(spec.slot).is_empty() { fail .InvalidSpec { field: "slot", value: "", line } }
+    if !is_valid_media_slug(spec.slug) { fail .InvalidSpec { field: "slug", value: spec.slug.clone(), line } }
+    if std.text.trim(spec.prompt).is_empty() { fail .InvalidSpec { field: "prompt", value: "", line } }
+    if std.text.trim(spec.alt).is_empty() { fail .MissingAltText { slug: spec.slug.clone(), path: source_path.clone() } }
+    if !is_valid_aspect(spec.aspect) { fail .InvalidSpec { field: "aspect", value: spec.aspect.clone(), line } }
+    if spec.width == 0 || spec.height == 0 {
+        fail .InvalidSpec { field: "dimensions", value: "${spec.width}x${spec.height}", line }
+    }
+}
+
+priv fn parse_kv_pair(line: str, sep: u8, line_num: u64) -> (str, str) fails { MediaError } {
+    let idx = std.text.find_byte_in(line, 0, line.len(), sep)
+    if idx >= line.len() { fail .InvalidSpec { field: "syntax", value: line.clone(), line: line_num } }
+    let key = std.text.trim(try { std.text.from_utf8_slice(line[0..idx])? } catch { _ => "" })
+    let raw = std.text.trim(try { std.text.from_utf8_slice(line[idx + 1..line.len()])? } catch { _ => "" })
+    if key.is_empty() { fail .InvalidSpec { field: "syntax", value: line.clone(), line: line_num } }
+    (key, strip_outer_quotes(raw))
+}
+
+priv fn flush_spec(mut out: Vec<ImageSpec>, has_cur: bool, spec: ImageSpec, source_path: str, line_num: u64) fails { MediaError } {
+    if !has_cur { return () }
+    validate_image_spec(spec, source_path, line_num)?
+    out.push(spec.clone())
+}
+
+priv fn empty_spec() -> ImageSpec { ImageSpec { slot: "", slug: "", prompt: "", alt: "" } }
+
+priv fn parse_toml_image_specs(lines: [str], end_idx: u64, source_path: str) -> Vec<ImageSpec> fails { MediaError } {
+    let out = Vec.new<ImageSpec>()
+    let cur = empty_spec()
+    let has_cur = false
+    let in_images = false
+    let i: u64 = 1
+    while i < end_idx {
+        let t = std.text.trim(lines[i])
+        if t.is_empty() || t.starts_with("#") { i = i + 1; continue }
+        if t == "[[images]]" {
+            flush_spec(mut out, has_cur, cur, source_path, i + 1)?
+            cur = empty_spec(); has_cur = true; in_images = true
+        } else if t.starts_with("[") {
+            flush_spec(mut out, has_cur, cur, source_path, i + 1)?
+            has_cur = false; in_images = false
+        } else if in_images && has_cur {
+            let (k, v) = parse_kv_pair(t, 61, i + 1)?
+            apply_spec_kv(mut cur, k, v, i + 1)?
+        }
+        i = i + 1
+    }
+    flush_spec(mut out, has_cur, cur, source_path, end_idx)?
+    out
+}
+
+priv fn parse_yaml_image_specs(lines: [str], end_idx: u64, source_path: str) -> Vec<ImageSpec> fails { MediaError } {
+    let out = Vec.new<ImageSpec>()
+    let cur = empty_spec()
+    let has_cur = false
+    let in_images = false
+    let i: u64 = 1
+    while i < end_idx {
+        let raw = lines[i]
+        let t = std.text.trim(raw)
+        if t.is_empty() || t.starts_with("#") { i = i + 1; continue }
+        let indented = raw.byte(0) == 32 || raw.byte(0) == 9
+        if !indented && t == "images:" { in_images = true }
+        else if !indented {
+            flush_spec(mut out, has_cur, cur, source_path, i + 1)?
+            has_cur = false; in_images = false
+        } else if in_images && t.starts_with("- ") {
+            flush_spec(mut out, has_cur, cur, source_path, i + 1)?
+            cur = empty_spec(); has_cur = true
+            let rest = std.text.trim(try { std.text.from_utf8_slice(t[2..t.len()])? } catch { _ => "" })
+            if !rest.is_empty() { let (k, v) = parse_kv_pair(rest, 58, i + 1)?; apply_spec_kv(mut cur, k, v, i + 1)? }
+        } else if in_images && has_cur {
+            let (k, v) = parse_kv_pair(t, 58, i + 1)?
+            apply_spec_kv(mut cur, k, v, i + 1)?
+        }
+        i = i + 1
+    }
+    flush_spec(mut out, has_cur, cur, source_path, end_idx)?
+    out
+}
+
+/// Extracts and validates declarative image specs from TOML (`+++`) or YAML (`---`) frontmatter.
+pub fn parse_image_specs(markdown: str, source_path: str) -> Vec<ImageSpec> fails { MediaError } {
+    let lines = std.text.lines(markdown)
+    if lines.is_empty() { return Vec.new<ImageSpec>() }
+    let fence = std.text.trim(lines[0])
+    if fence != "+++" && fence != "---" { return Vec.new<ImageSpec>() }
+    let end_idx: u64 = 0
+    let i: u64 = 1
+    while i < lines.len() {
+        if std.text.trim(lines[i]) == fence { end_idx = i; break }
+        i = i + 1
+    }
+    if end_idx == 0 { fail .InvalidSpec { field: "frontmatter", value: "unterminated header", line: 1 } }
+    let specs = if fence == "+++" {
+        parse_toml_image_specs(lines, end_idx, source_path)?
+    } else {
+        parse_yaml_image_specs(lines, end_idx, source_path)?
+    }
+    let seen_slots = Set.new<str>()
+    for spec in specs {
+        if !seen_slots.insert(spec.slot.clone()) { fail .DuplicateSpec { slot: spec.slot.clone(), path: source_path.clone() } }
+    }
+    specs
+}
+
+priv fn extract_art_section(body: str) -> str {
+    let capturing = false
+    let buf = std.text.Builder.new()
+    for line in std.text.lines(body) {
+        let t = std.text.trim(line)
+        let lower = std.text.ascii_lower_str(t)
+        if lower.starts_with("## ") || lower.starts_with("# ") {
+            if capturing { break }
+            if lower.contains("art direction") || lower.contains("imagery") || lower.contains("visual") { capturing = true }
+            continue
+        }
+        if capturing && !t.is_empty() { if buf.len() > 0 { buf.push_str(" ") }; buf.push_str(t) }
+    }
+    buf.finish()
+}
+
+/// Converts a parsed `DESIGN.md` specification into structured art-direction constraints.
+pub fn art_direction_from_design_spec(spec: pulpcms.design.DesignSpec) -> ArtDirection {
+    let section = extract_art_section(spec.body)
+    let guidance = if !section.is_empty() { section } else { std.text.trim(spec.summary) }
+    ArtDirection {
+        theme_name: std.text.trim(spec.name), tone: std.text.trim(spec.tone),
+        palette: std.text.trim(spec.palette), guidance,
+    }
+}
+
+/// Deterministically injects `DESIGN.md` art direction and optional per-spec style into a prompt.
+pub fn inject_art_direction(base_prompt: str, art: ArtDirection, style_override: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(std.text.trim(base_prompt))
+    let style = std.text.trim(style_override)
+    if !style.is_empty() { out.push_str(". Style: ${style}") }
+    if !art.theme_name.is_empty() { out.push_str(". Theme: ${art.theme_name}") }
+    if !art.tone.is_empty() { out.push_str(". Tone: ${art.tone}") }
+    if !art.palette.is_empty() { out.push_str(". Colour palette: ${art.palette}") }
+    if !art.guidance.is_empty() { out.push_str(". Art direction: ${art.guidance}") }
+    out.finish()
+}
+
+/// Computes a deterministic SHA-256 fingerprint over the full generation spec for cache reuse.
+pub fn prompt_fingerprint(
+    full_prompt: str, aspect: str, fmt: MediaFormat, width: u64, height: u64, negative_prompt: str,
+) -> str {
+    sha256_hex("${full_prompt}\naspect=${aspect}\nformat=${format_extension(fmt)}\nsize=${width}x${height}\nneg=${negative_prompt}")
+}
+
+/// Builds a deterministic media generation/reuse plan from validated specs, `DESIGN.md`, and manifest.
+pub fn build_media_plan(
+    site_id: str, assets_dir: str, provider: pulpcms.config.ImageProvider,
+    design_spec: pulpcms.design.DesignSpec, manifest: MediaManifest, specs: [(str, ImageSpec)],
+) -> MediaPlan fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(assets_dir) { fail .UnsafePath { path: assets_dir.clone() } }
+    let art = art_direction_from_design_spec(design_spec)
+    let items = Vec.new<PlannedMediaItem>()
+    let seen = Set.new<str>()
+    let gen_count: u64 = 0
+    let reuse_count: u64 = 0
+    for pair in specs {
+        let source_path = pair.0; let spec = pair.1
+        validate_image_spec(spec, source_path, 0)?
+        if !seen.insert("${source_path}#${spec.slot}") {
+            fail .DuplicateSpec { slot: spec.slot.clone(), path: source_path.clone() }
+        }
+        let full_prompt = inject_art_direction(spec.prompt, art, spec.style)
+        let hash = prompt_fingerprint(full_prompt, spec.aspect, spec.format, spec.width, spec.height, spec.negative_prompt)
+        let ext = format_extension(spec.format)
+        let action: PlanAction = .Generate
+        let target_path = join_media_path(assets_dir, "${spec.slug}.<sha12>.${ext}")
+        match find_entry_by_slug(manifest, spec.slug) {
+            .Some(entry) => if entry.prompt_hash == hash && entry.format == ext {
+                action = .Reuse; target_path = entry.path; reuse_count = reuse_count + 1
+            } else { gen_count = gen_count + 1 },
+            .None => { gen_count = gen_count + 1 },
+        }
+        items.push(PlannedMediaItem {
+            source_path: source_path.clone(), slot: spec.slot.clone(), slug: spec.slug.clone(),
+            alt: spec.alt.clone(), aspect: spec.aspect.clone(), format: spec.format,
+            width: spec.width, height: spec.height, raw_prompt: spec.prompt.clone(),
+            full_prompt, negative_prompt: spec.negative_prompt.clone(), prompt_hash: hash,
+            action, target_path,
+        })
+    }
+    MediaPlan {
+        site_id: site_id.clone(), assets_dir: assets_dir.clone(), provider,
+        art_direction: art, items, generate_count: gen_count, reuse_count,
+    }
+}
+
+/// Serialises a `MediaPlan` deterministically as JSON with properly escaped string fields.
+pub fn plan_to_json(plan: MediaPlan) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_field(mut out, "site_id", plan.site_id, false)
+    push_json_field(mut out, "assets_dir", plan.assets_dir, true)
+    push_json_field(mut out, "provider", format_provider_name(plan.provider), true)
+    push_json_u64(mut out, "generate", plan.generate_count, true)
+    push_json_u64(mut out, "reuse", plan.reuse_count, true)
+    out.push_str(", \"items\": [")
+    let i: u64 = 0
+    while i < plan.items.len() {
+        let item = plan.items[i]
+        let act = if item.action == PlanAction.Reuse { "reuse" } else { "generate" }
+        if i > 0 { out.push_str(",") }
+        out.push_str("\n    {")
+        push_json_field(mut out, "source", item.source_path, false)
+        push_json_field(mut out, "slot", item.slot, true)
+        push_json_field(mut out, "slug", item.slug, true)
+        push_json_field(mut out, "action", act, true)
+        push_json_field(mut out, "aspect", item.aspect, true)
+        push_json_field(mut out, "format", format_extension(item.format), true)
+        push_json_u64(mut out, "width", item.width, true)
+        push_json_u64(mut out, "height", item.height, true)
+        push_json_field(mut out, "alt", item.alt, true)
+        push_json_field(mut out, "prompt", item.full_prompt, true)
+        push_json_field(mut out, "prompt_hash", item.prompt_hash, true)
+        push_json_field(mut out, "target", item.target_path, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    if plan.items.len() > 0 { out.push_str("\n  ") }
+    out.push_str("]}\n")
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// Renders a concise human-readable summary for `pulpcms media plan`.
+pub fn plan_to_summary(plan: MediaPlan) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("media plan (${plan.site_id}): ${plan.generate_count} generate, ${plan.reuse_count} reuse, provider=${format_provider_name(plan.provider)}")
+    for item in plan.items {
+        let act = if item.action == PlanAction.Reuse { "REUSE   " } else { "GENERATE" }
+        out.push_line("  ${act} ${item.slug} (${item.aspect} ${item.width}x${item.height}) -> ${item.target_path}")
+    }
+    out.finish()
+}
+
+/// Extracts Markdown `![alt](target)` image references while skipping fenced code blocks.
+pub fn extract_markdown_image_refs(markdown: str, source_path: str) -> Vec<MediaUsageRef> {
+    let refs = Vec.new<MediaUsageRef>()
+    let in_fence = false
+    for line in std.text.lines(markdown) {
+        let t = std.text.trim(line)
+        if t.starts_with("```") || t.starts_with("~~~") { in_fence = !in_fence; continue }
+        if in_fence { continue }
+        let pos: u64 = 0
+        while pos + 4 < line.len() {
+            let bang = try { std.text.find_from(line, "![", pos)? } catch { _ => break }
+            let close_br = std.text.find_byte_in(line, bang + 2, line.len(), 93)
+            if close_br + 1 >= line.len() || line.byte(close_br + 1) != 40 { pos = bang + 2; continue }
+            let close_paren = std.text.find_byte_in(line, close_br + 2, line.len(), 41)
+            if close_paren >= line.len() { break }
+            let alt = try { std.text.from_utf8_slice(line[bang + 2..close_br])? } catch { _ => "" }
+            let target = std.text.trim(try { std.text.from_utf8_slice(line[close_br + 2..close_paren])? } catch { _ => "" })
+            refs.push(MediaUsageRef { source_path: source_path.clone(), target, alt })
+            pos = close_paren + 1
+        }
+    }
+    refs
+}
+
+priv fn collect_md_specs(dir: str, mut out: Vec<(str, ImageSpec)>) needs { std.sys.Fs } fails { MediaError } {
+    if !ensure_no_symlink_chain(dir)? { return () }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: dir.clone(), message: "failed to list content directory" }
+    }
+    entries.sort_by(|a, b| compare_str(a.name, b.name))
+    for entry in entries {
+        if !pulpcms.content.is_safe_rel_path(entry.name) { fail .UnsafePath { path: entry.name.clone() } }
+        let full = join_media_path(dir, entry.name)
+        if entry.kind == std.sys.FileKind.Symlink { fail .SymlinkRefused { path: full } }
+        else if entry.kind == std.sys.FileKind.Dir { collect_md_specs(full, mut out)? }
+        else if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".md") {
+            let text = try { std.sys.Fs.read_text(full)? } catch {
+                std.sys.IoError { .. } => fail .IoError { path: full, message: "failed to read markdown" }
+                std.Malformed { .. } => fail .InvalidSpec { field: "utf8", value: full, line: 0 }
+            }
+            let parsed = parse_image_specs(text, full)?
+            for spec in parsed { out.push((full.clone(), spec.clone())) }
+        }
+    }
+}
+
+/// Scans `content_dir` hermetically (refusing symlinks) and returns all declared image specs.
+pub fn collect_specs_from_dir(content_dir: str) -> Vec<(str, ImageSpec)> needs { std.sys.Fs } fails { MediaError } {
+    let out = Vec.new<(str, ImageSpec)>()
+    collect_md_specs(content_dir, mut out)?
+    out
+}
+
+priv fn load_optional_design(design_path: str) -> pulpcms.design.DesignSpec needs { std.sys.Fs } fails { MediaError } {
+    if design_path.is_empty() || !ensure_no_symlink_chain(design_path)? { return pulpcms.design.DesignSpec {} }
+    let raw = try { std.sys.Fs.read_text(design_path)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: design_path.clone(), message: "failed to read DESIGN.md" }
+        std.Malformed { .. } => fail .InvalidSpec { field: "design", value: design_path.clone(), line: 0 }
+    }
+    try { pulpcms.design.parse_design_md(raw)? } catch { e => fail .InvalidSpec { field: "design", value: "${e}", line: 0 } }
+}
+
+/// Runs the `pulpcms media plan` workflow hermetically, returning `(exit_code, stdout, stderr)`.
+pub fn run_media_plan_cli(args: [str]) -> (u8, str, str) needs { std.sys.Fs } {
+    let content_dir = "content"; let assets_dir = "assets"
+    let design_path = "DESIGN.md"; let manifest_path = "assets/manifest.json"
+    let site_id = "main"; let provider: pulpcms.config.ImageProvider = .Antigravity
+    let as_json = false; let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" { as_json = true; i = i + 1 }
+        else if arg == "--content" && i + 1 < args.len() { content_dir = args[i + 1].clone(); i = i + 2 }
+        else if arg == "--assets" && i + 1 < args.len() { assets_dir = args[i + 1].clone(); i = i + 2 }
+        else if arg == "--design" && i + 1 < args.len() { design_path = args[i + 1].clone(); i = i + 2 }
+        else if arg == "--manifest" && i + 1 < args.len() { manifest_path = args[i + 1].clone(); i = i + 2 }
+        else if arg == "--site" && i + 1 < args.len() { site_id = args[i + 1].clone(); i = i + 2 }
+        else if arg == "--provider" && i + 1 < args.len() {
+            let .Some(p) = parse_provider_name(args[i + 1]) else {
+                return (2, "", "pulpcms media plan: unknown provider '${args[i + 1]}'")
+            }
+            provider = p; i = i + 2
+        } else { return (2, "", "pulpcms media plan: invalid argument '${arg}'") }
+    }
+    let plan = try {
+        let manifest = load_media_manifest(manifest_path)?
+        let design = load_optional_design(design_path)?
+        build_media_plan(site_id, assets_dir, provider, design, manifest, collect_specs_from_dir(content_dir)?)?
+    } catch { e => return (1, "", "pulpcms media plan: ${e}") }
+    (0, if as_json { plan_to_json(plan) } else { plan_to_summary(plan) }, "")
+}
+
+/// CLI handler for `pulpcms media plan [--content <dir>] [--assets <dir>] [--design <path>] [--manifest <path>] [--provider <name>] [--site <id>] [--json]`.
+pub fn run_media_plan_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (code, stdout, stderr) = run_media_plan_cli(args)
+    if !stderr.is_empty() { std.sys.Stdio.eprintln(stderr) }
+    if !stdout.is_empty() { let _ = try { std.sys.Stdio.write_out(stdout)? } catch { _ => () } }
+    code
+}

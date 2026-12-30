@@ -1,0 +1,418 @@
+namespace pulpcms.media
+
+priv fn sample_png_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_jpeg_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [255u8, 216, 255, 224, 0, 16, 74, 70, 73, 70]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_webp_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [82u8, 73, 70, 70, 36, 0, 0, 0, 87, 69, 66, 80]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_avif_bytes() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let hdr = [0u8, 0, 0, 16, 102, 116, 121, 112, 97, 118, 105, 102]
+    for b in hdr { out.push(b) }
+    out
+}
+
+priv fn sample_design_spec() -> pulpcms.design.DesignSpec {
+    pulpcms.design.DesignSpec {
+        name: "editorial",
+        summary: "Calm high-contrast editorial imagery",
+        tone: "crisp and grounded",
+        palette: "warm slate and terracotta",
+        body: "## Art Direction\nNatural daylight, minimal clutter, matte paper textures.\n\n## Layout\nWide margins.",
+    }
+}
+
+test "sniffs media magic bytes hashes content and writes content-addressed assets" {
+    let png = sample_png_bytes()
+    let jpg = sample_jpeg_bytes()
+    let webp = sample_webp_bytes()
+    let avif = sample_avif_bytes()
+    let svg: [u8] = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"></svg>"
+
+    assert(sniff_media_format(png) == .Some(.Png))
+    assert(sniff_media_format(jpg) == .Some(.Jpeg))
+    assert(sniff_media_format(webp) == .Some(.WebP))
+    assert(sniff_media_format(avif) == .Some(.Avif))
+    assert(sniff_media_format(svg) == .Some(.Svg))
+    assert(sniff_media_format("not-an-image") == .None)
+    assert(parse_media_format("jpeg") == .Some(.Jpeg))
+    assert(parse_media_format("bmp") == .None)
+
+    let digest = sha256_hex(png)
+    let short = sha12_hex(png)
+    assert(digest.len() == 64)
+    assert(short.len() == 12)
+    assert(digest.starts_with(short))
+    assert(content_addressed_path("assets", "hero-banner", short, .Png) == "assets/hero-banner.${short}.png")
+
+    provide { std.sys.MemFs } {
+        let manifest = MediaManifest {}
+        let entry = write_asset_and_register(
+            mut manifest, "assets", "hero-banner", "Sunlit studio desk", .Png,
+            png, 1200, 630, "antigravity", "abc123",
+        )?
+        assert(entry.path == "assets/hero-banner.${short}.png")
+        assert(entry.bytes == png.len())
+        assert(manifest.entries.len() == 1)
+
+        save_media_manifest(manifest, "assets/manifest.json")?
+        let reloaded = load_media_manifest("assets/manifest.json")?
+        assert(reloaded.entries.len() == 1)
+        assert(reloaded.entries[0] == entry)
+
+        let e_mismatch = try {
+            let _ = write_asset_and_register(
+                mut manifest, "assets", "bad-ext", "Alt text", .Png, jpg, 800, 600, "codex", "h1",
+            )?
+            MediaError.EmptyAsset { slug: "none" }
+        } catch { e => e }
+        assert(e_mismatch == MediaError.FormatMismatch { slug: "bad-ext", expected: "png", actual: "jpg" })
+
+        let e_empty = try {
+            let _ = write_asset_and_register(
+                mut manifest, "assets", "empty", "Alt text", .Png, [], 800, 600, "codex", "h1",
+            )?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_empty == MediaError.EmptyAsset { slug: "empty" })
+
+        let e_alt = try {
+            let _ = write_asset_and_register(
+                mut manifest, "assets", "no-alt", "   ", .Png, png, 800, 600, "codex", "h1",
+            )?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_alt == MediaError.MissingAltText { slug: "no-alt", path: "assets" })
+    }
+}
+
+test "parses TOML and YAML frontmatter image specs and fails closed on invalid input" {
+    let toml_md = r#"+++
+title = "Launch Post"
+slug = "launch-post"
+date = "2026-12-30"
+status = "published"
+
+[[images]]
+slot = "hero"
+slug = "launch-hero"
+prompt = "Minimal wooden press printing broadsheet"
+alt = "Minimal wooden press printing a broadsheet newspaper"
+aspect = "16:9"
+format = "png"
+width = 1600
+height = 900
+negative_prompt = "text overlay, watermark"
++++
+Body copy here.
+"#
+    let toml_specs = parse_image_specs(toml_md, "content/launch.md")?
+    assert(toml_specs.len() == 1)
+    assert(toml_specs[0].slot == "hero")
+    assert(toml_specs[0].slug == "launch-hero")
+    assert(toml_specs[0].format == MediaFormat.Png)
+    assert(toml_specs[0].width == 1600)
+    assert(toml_specs[0].height == 900)
+
+    let yaml_md = r#"---
+title: Notes
+images:
+  - slot: og
+    slug: notes-og
+    prompt: Clean architectural grid
+    alt: Clean architectural grid diagram
+    aspect: 4:3
+    format: webp
+    width: 1200
+    height: 900
+---
+Body text.
+"#
+    let yaml_specs = parse_image_specs(yaml_md, "content/notes.md")?
+    assert(yaml_specs.len() == 1)
+    assert(yaml_specs[0].slot == "og")
+    assert(yaml_specs[0].format == MediaFormat.WebP)
+    assert(yaml_specs[0].aspect == "4:3")
+
+    let missing_alt_md = "+++\n[[images]]\nslot = \"hero\"\nslug = \"no-alt\"\nprompt = \"Desk\"\n+++\n"
+    let e_alt = try {
+        let _ = parse_image_specs(missing_alt_md, "content/bad.md")?
+        MediaError.ProviderDisabled
+    } catch { e => e }
+    assert(e_alt == MediaError.MissingAltText { slug: "no-alt", path: "content/bad.md" })
+
+    let bad_aspect_md = "+++\n[[images]]\nslot = \"hero\"\nslug = \"bad-aspect\"\nprompt = \"Desk\"\nalt = \"Desk\"\naspect = \"7:3\"\n+++\n"
+    let e_asp = try {
+        let _ = parse_image_specs(bad_aspect_md, "content/bad.md")?
+        MediaError.ProviderDisabled
+    } catch { e => e }
+    assert(e_asp is MediaError.InvalidSpec { field: "aspect", value: "7:3", .. })
+
+    let dup_slot_md = r#"+++
+[[images]]
+slot = "hero"
+slug = "first"
+prompt = "One"
+alt = "First image"
+[[images]]
+slot = "hero"
+slug = "second"
+prompt = "Two"
+alt = "Second image"
++++
+"#
+    let e_dup = try {
+        let _ = parse_image_specs(dup_slot_md, "content/dup.md")?
+        MediaError.ProviderDisabled
+    } catch { e => e }
+    assert(e_dup == MediaError.DuplicateSpec { slot: "hero", path: "content/dup.md" })
+}
+
+test "injects DESIGN.md art direction reuses matching entries and runs media plan CLI" {
+    let design = sample_design_spec()
+    let art = art_direction_from_design_spec(design)
+    assert(art.theme_name == "editorial")
+    assert(art.palette == "warm slate and terracotta")
+    assert(art.guidance.contains("Natural daylight"))
+    assert(!art.guidance.contains("Wide margins"))
+
+    let spec = ImageSpec {
+        slot: "hero",
+        slug: "home-hero",
+        prompt: "Editorial desk with </script> \"notes\"",
+        alt: "Editorial desk with notes",
+        aspect: "16:9",
+        format: .Png,
+        style: "editorial film grain",
+        width: 1200,
+        height: 630,
+    }
+    let full_prompt = inject_art_direction(spec.prompt, art, spec.style)
+    assert(full_prompt.contains("Colour palette: warm slate and terracotta"))
+    assert(full_prompt.contains("Style: editorial film grain"))
+    assert(full_prompt.contains("Art direction: Natural daylight"))
+
+    let hash = prompt_fingerprint(full_prompt, spec.aspect, spec.format, spec.width, spec.height, spec.negative_prompt)
+    let plan_new = build_media_plan("main", "assets", .Antigravity, design, MediaManifest {}, [("content/index.md", spec.clone())])?
+    assert(plan_new.generate_count == 1)
+    assert(plan_new.reuse_count == 0)
+    assert(plan_new.items[0].action == PlanAction.Generate)
+    assert(plan_new.items[0].target_path == "assets/home-hero.<sha12>.png")
+
+    let json = plan_to_json(plan_new)
+    assert(json.contains("\\\"notes\\\""))
+    assert(json.contains("\"action\": \"generate\""))
+    let summary = plan_to_summary(plan_new)
+    assert(summary.contains("1 generate, 0 reuse"))
+
+    provide { std.sys.MemFs } {
+        let manifest = MediaManifest {}
+        let entry = write_asset_and_register(
+            mut manifest, "assets", "home-hero", spec.alt, .Png,
+            sample_png_bytes(), 1200, 630, "antigravity", hash,
+        )?
+        save_media_manifest(manifest, "assets/manifest.json")?
+
+        let plan_reuse = build_media_plan("main", "assets", .Antigravity, design, manifest, [("content/index.md", spec)])?
+        assert(plan_reuse.generate_count == 0)
+        assert(plan_reuse.reuse_count == 1)
+        assert(plan_reuse.items[0].action == PlanAction.Reuse)
+        assert(plan_reuse.items[0].target_path == entry.path)
+
+        std.sys.Fs.make_dir_all("content")?
+        std.sys.write_text("DESIGN.md", "---\nname: editorial\npalette: warm slate\n---\n## Art Direction\nCrisp light.\n")?
+        std.sys.write_text("content/home.md", "+++\n[[images]]\nslot = \"hero\"\nslug = \"cli-hero\"\nprompt = \"Bookshop window\"\nalt = \"Bookshop window\"\n+++\nHello\n")?
+
+        let (rc, out, err) = run_media_plan_cli(["--content", "content", "--assets", "assets", "--design", "DESIGN.md", "--manifest", "assets/manifest.json", "--provider", "codex", "--json"])
+        assert(rc == 0)
+        assert(err.is_empty())
+        assert(out.contains("\"provider\": \"codex\""))
+        assert(out.contains("\"slug\": \"cli-hero\""))
+        assert(out.contains("Crisp light."))
+        let (bad_rc, bad_out, bad_err) = run_media_plan_cli(["--provider", "unknown_backend"])
+        assert(bad_rc == 2)
+        assert(bad_out.is_empty())
+        assert(bad_err.contains("unknown provider"))
+    }
+}
+
+test "supports native Antigravity and Codex MCP handoffs and Fal.ai provider seam" {
+    let design = sample_design_spec()
+    let spec = ImageSpec {
+        slot: "hero", slug: "mcp-hero", prompt: "Press room",
+        alt: "Letterpress room", aspect: "1:1", format: .Png, width: 1024, height: 1024,
+    }
+    let plan = build_media_plan("main", "assets", .Antigravity, design, MediaManifest {}, [("content/p.md", spec)])?
+    let item = plan.items[0].clone()
+
+    let ag_handoff = build_mcp_handoff(.Antigravity, "assets", item.clone())?
+    assert(ag_handoff.provider == "antigravity")
+    assert(ag_handoff.tool_name == "generate_image")
+    assert(ag_handoff.payload_json.contains("\"tool\": \"generate_image\""))
+
+    let cx_handoff = build_mcp_handoff(.Codex, "assets", item.clone())?
+    assert(cx_handoff.provider == "codex")
+    assert(cx_handoff.tool_name == "imagegen.generate")
+    assert(cx_handoff.payload_json.contains("\"tool\": \"imagegen.generate\""))
+
+    let bad_fal = ProviderConfig { provider: .FalAi, fal_endpoint: "http://insecure.example/fal" }
+    let e_http = try { let _ = build_fal_request(bad_fal, item.clone())?; MediaError.ProviderDisabled } catch { e => e }
+    assert(e_http is MediaError.ProviderError { provider: "fal_ai", .. })
+
+    let fal_cfg = ProviderConfig { provider: .FalAi, output_dir: "assets" }
+    let fal_req = build_fal_request(fal_cfg, item.clone())?
+    assert(fal_req.image_size == "square_hd")
+    assert(fal_req.output_format == "png")
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let manifest = MediaManifest {}
+        write_handoff_bundle([ag_handoff, cx_handoff], "handoffs.json")?
+        let bundle = std.sys.Fs.read_text("handoffs.json")?
+        assert(bundle.contains("generate_image"))
+        assert(bundle.contains("imagegen.generate"))
+
+        let e_disabled = try {
+            let _ = execute_plan_item(
+                mut manifest, ProviderConfig { provider: .None }, item.clone(),
+                |_req, _key| .Ok(sample_png_bytes()),
+            )?
+            MediaError.EmptyAsset { slug: "none" }
+        } catch { e => e }
+        assert(e_disabled == MediaError.ProviderDisabled)
+
+        let e_nocred = try {
+            let _ = execute_plan_item(
+                mut manifest, fal_cfg.clone(), item.clone(),
+                |_req, _key| .Ok(sample_png_bytes()),
+            )?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_nocred == MediaError.MissingCredentials { env_var: "FAL_KEY" })
+
+        std.sys.Env.TestControl.set("FAL_KEY", "test-secret-token-value")
+        let outcome = execute_plan_item(
+            mut manifest, fal_cfg, item.clone(),
+            |req, key| {
+                assert(req.image_size == "square_hd")
+                assert(key == "test-secret-token-value")
+                .Ok(sample_png_bytes())
+            },
+        )?
+        match outcome {
+            .Generated { entry } => {
+                assert(entry.provider == "fal_ai")
+                assert(entry.path.starts_with("assets/mcp-hero."))
+                assert(!encode_manifest_json(manifest).contains("test-secret-token-value"))
+            }
+            .HandoffReady { .. } => assert(false),
+        }
+
+        let handoff_outcome = execute_plan_item(
+            mut manifest, ProviderConfig { provider: .Antigravity, output_dir: "assets" }, item,
+            |_req, _key| .Ok(sample_png_bytes()),
+        )?
+        match handoff_outcome {
+            .HandoffReady { handoff } => assert(handoff.tool_name == "generate_image"),
+            .Generated { .. } => assert(false),
+        }
+    }
+}
+
+test "audits alt text zero orphans zero broken refs and content hashes" {
+    provide { std.sys.MemFs } {
+        let manifest = MediaManifest {}
+        let png = sample_png_bytes()
+        let entry = write_asset_and_register(
+            mut manifest, "assets", "cover", "Cover illustration", .Png, png, 1200, 630, "antigravity", "h1",
+        )?
+        let md = "Intro\n```md\n![](ignored.png)\n```\n![Cover illustration](${entry.path})\n![Remote](https://example.com/a.png)\n"
+        let refs = extract_markdown_image_refs(md, "content/post.md")
+        assert(refs.len() == 2)
+
+        let clean = audit_site_media(manifest, "assets", refs)?
+        assert(is_audit_clean(clean))
+        assert_media_audit_clean(clean)?
+
+        let orphan = audit_site_media(manifest, "assets", [])?
+        assert(orphan.orphan_assets.len() == 1)
+        assert(orphan.orphan_assets[0] == entry.path)
+
+        let broken_refs = [MediaUsageRef { source_path: "content/post.md", target: "assets/missing.png", alt: "Missing" }]
+        let broken = audit_site_media(manifest, "assets", broken_refs)?
+        assert(broken.broken_refs.len() == 1)
+
+        let empty_alt_refs = [MediaUsageRef { source_path: "content/post.md", target: entry.path.clone(), alt: "  " }]
+        let no_alt = audit_site_media(manifest, "assets", empty_alt_refs)?
+        assert(no_alt.missing_alt.len() == 1)
+
+        std.sys.Fs.write(entry.path, sample_jpeg_bytes())?
+        let tampered = audit_site_media(manifest, "assets", refs)?
+        assert(tampered.hash_mismatches.len() == 1)
+    }
+}
+
+test "refuses symlinked parent directories and leaves on load save and write" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("elsewhere")?
+        std.sys.Fs.symlink("elsewhere", "assets")?
+        let manifest = MediaManifest {}
+
+        let e_load = try {
+            let _ = load_media_manifest("assets/manifest.json")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_load == MediaError.SymlinkRefused { path: "assets" })
+
+        let e_save = try {
+            save_media_manifest(manifest, "assets/manifest.json")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_save == MediaError.SymlinkRefused { path: "assets" })
+
+        let e_write = try {
+            let _ = write_asset_and_register(
+                mut manifest, "assets", "escape", "Alt text", .Png,
+                sample_png_bytes(), 100, 100, "antigravity", "h1",
+            )?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_write == MediaError.SymlinkRefused { path: "assets" })
+
+        std.sys.Fs.make_dir_all("real_assets")?
+        std.sys.Fs.symlink("elsewhere", "real_assets/sub")?
+        let e_nested = try {
+            save_media_manifest(manifest, "real_assets/sub/manifest.json")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_nested == MediaError.SymlinkRefused { path: "real_assets/sub" })
+
+        std.sys.Fs.symlink("elsewhere/other.json", "real_assets/manifest.json")?
+        let e_leaf = try {
+            let _ = load_media_manifest("real_assets/manifest.json")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_leaf == MediaError.SymlinkRefused { path: "real_assets/manifest.json" })
+
+        let e_trav = try {
+            let _ = load_media_manifest("../outside/manifest.json")?
+            MediaError.ProviderDisabled
+        } catch { e => e }
+        assert(e_trav == MediaError.UnsafePath { path: "../outside/manifest.json" })
+    }
+}

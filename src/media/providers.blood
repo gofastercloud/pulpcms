@@ -1,0 +1,185 @@
+namespace pulpcms.media
+
+/// Configuration for the image generation provider seam.
+@derive(Eq, Show)
+pub struct ProviderConfig {
+    provider: pulpcms.config.ImageProvider = .None,
+    output_dir: str = "assets",
+    fal_endpoint: str = "https://fal.run/fal-ai/flux/schnell",
+    fal_model: str = "fal-ai/flux/schnell",
+    fal_env_var: str = "FAL_KEY",
+}
+
+/// Structured native MCP imagegen handoff request for Antigravity or Codex agents.
+@derive(Eq, Show)
+pub struct McpHandoffRequest {
+    provider: str, tool_name: str, slug: str, slot: str,
+    prompt: str, negative_prompt: str, aspect: str, width: u64, height: u64,
+    format: str, alt: str, output_dir: str, prompt_hash: str, payload_json: str,
+}
+
+/// Structured HTTP request envelope for the Fal.ai image generation seam.
+@derive(Eq, Show)
+pub struct FalRequest {
+    endpoint: str, model: str, prompt: str, negative_prompt: str,
+    image_size: str, output_format: str, body_json: str, auth_env_var: str,
+}
+
+/// Result of executing a single planned media item through the configured provider seam.
+@derive(Eq, Show)
+pub enum GenerationOutcome {
+    Generated { entry: MediaAssetEntry },
+    HandoffReady { handoff: McpHandoffRequest },
+}
+
+/// Returns the canonical lowercase identifier for a configured image provider.
+pub fn format_provider_name(provider: pulpcms.config.ImageProvider) -> str {
+    match provider { .None => "none", .Antigravity => "antigravity", .Codex => "codex", .FalAi => "fal_ai" }
+}
+
+/// Parses a provider name accepted by CLI flags and `pulp.toml`.
+pub fn parse_provider_name(raw: str) -> Option<pulpcms.config.ImageProvider> {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "none" => .Some(.None), "antigravity" => .Some(.Antigravity),
+        "codex" => .Some(.Codex), "fal_ai" | "fal-ai" | "fal" => .Some(.FalAi), _ => .None,
+    }
+}
+
+priv fn mcp_tool_name(provider: pulpcms.config.ImageProvider) -> str fails { MediaError } {
+    match provider {
+        .Antigravity => "generate_image",
+        .Codex => "imagegen.generate",
+        _ => fail .ProviderError {
+            provider: format_provider_name(provider),
+            message: "provider does not support native MCP handoff",
+        },
+    }
+}
+
+priv fn has_control_or_space(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b <= 32 || b == 127 { return true } }
+    false
+}
+
+priv fn map_fal_image_size(aspect: str) -> str {
+    match aspect {
+        "1:1" => "square_hd", "16:9" | "21:9" => "landscape_16_9",
+        "4:3" | "3:2" => "landscape_4_3", "4:5" => "portrait_4_3",
+        "9:16" => "portrait_16_9", _ => "landscape_16_9",
+    }
+}
+
+/// Builds a native Antigravity or Codex MCP imagegen handoff request for a planned media item.
+pub fn build_mcp_handoff(
+    provider: pulpcms.config.ImageProvider, output_dir: str, item: PlannedMediaItem,
+) -> McpHandoffRequest fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(output_dir) { fail .UnsafePath { path: output_dir.clone() } }
+    if std.text.trim(item.alt).is_empty() {
+        fail .MissingAltText { slug: item.slug.clone(), path: item.source_path.clone() }
+    }
+    let tool = mcp_tool_name(provider)?
+    let pname = format_provider_name(provider)
+    let fmt_ext = format_extension(item.format)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_field(mut out, "provider", pname, false)
+    push_json_field(mut out, "tool", tool, true)
+    push_json_field(mut out, "slug", item.slug, true)
+    push_json_field(mut out, "slot", item.slot, true)
+    push_json_field(mut out, "prompt", item.full_prompt, true)
+    push_json_field(mut out, "negative_prompt", item.negative_prompt, true)
+    push_json_field(mut out, "aspect", item.aspect, true)
+    push_json_u64(mut out, "width", item.width, true)
+    push_json_u64(mut out, "height", item.height, true)
+    push_json_field(mut out, "format", fmt_ext, true)
+    push_json_field(mut out, "alt", item.alt, true)
+    push_json_field(mut out, "output_dir", output_dir, true)
+    push_json_field(mut out, "prompt_hash", item.prompt_hash, true)
+    out.push_str("}")
+    let payload = try { out.to_str()? } catch { _ => "" }
+    McpHandoffRequest {
+        provider: pname, tool_name: tool, slug: item.slug.clone(), slot: item.slot.clone(),
+        prompt: item.full_prompt.clone(), negative_prompt: item.negative_prompt.clone(),
+        aspect: item.aspect.clone(), width: item.width, height: item.height,
+        format: fmt_ext, alt: item.alt.clone(), output_dir: output_dir.clone(),
+        prompt_hash: item.prompt_hash.clone(), payload_json: payload,
+    }
+}
+
+/// Builds a validated HTTPS Fal.ai request envelope without embedding credentials in the body.
+pub fn build_fal_request(cfg: ProviderConfig, item: PlannedMediaItem) -> FalRequest fails { MediaError } {
+    if !cfg.fal_endpoint.starts_with("https://") || cfg.fal_endpoint.len() <= 8 || has_control_or_space(cfg.fal_endpoint) {
+        fail .ProviderError { provider: "fal_ai", message: "Fal.ai endpoint must be a valid https:// URL" }
+    }
+    if std.text.trim(item.alt).is_empty() {
+        fail .MissingAltText { slug: item.slug.clone(), path: item.source_path.clone() }
+    }
+    let image_size = map_fal_image_size(item.aspect)
+    let fmt_ext = format_extension(item.format)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_field(mut out, "model", cfg.fal_model, false)
+    push_json_field(mut out, "prompt", item.full_prompt, true)
+    push_json_field(mut out, "negative_prompt", item.negative_prompt, true)
+    push_json_field(mut out, "image_size", image_size, true)
+    push_json_field(mut out, "output_format", fmt_ext, true)
+    out.push_str("}")
+    let body = try { out.to_str()? } catch { _ => "" }
+    FalRequest {
+        endpoint: cfg.fal_endpoint.clone(), model: cfg.fal_model.clone(),
+        prompt: item.full_prompt.clone(), negative_prompt: item.negative_prompt.clone(),
+        image_size, output_format: fmt_ext, body_json: body, auth_env_var: cfg.fal_env_var.clone(),
+    }
+}
+
+/// Reads the caller-supplied Fal.ai API key from the environment, failing closed when missing or blank.
+pub fn resolve_fal_key(cfg: ProviderConfig) -> str needs { std.sys.Env } fails { MediaError } {
+    let env_name = if cfg.fal_env_var.is_empty() { "FAL_KEY" } else { cfg.fal_env_var.clone() }
+    let .Some(raw) = std.sys.Env.var(env_name) else { fail .MissingCredentials { env_var: env_name } }
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() { fail .MissingCredentials { env_var: env_name } }
+    trimmed
+}
+
+/// Validates generated image bytes, stores them under `<assets_dir>/<slug>.<sha12>.<ext>`,
+/// and registers them in `manifest`.
+pub fn ingest_generated_bytes(
+    mut manifest: MediaManifest, assets_dir: str, item: PlannedMediaItem, provider_name: str, bytes: [u8],
+) -> MediaAssetEntry needs { std.sys.Fs } fails { MediaError } {
+    write_asset_and_register(
+        mut manifest, assets_dir, item.slug, item.alt, item.format,
+        bytes, item.width, item.height, provider_name, item.prompt_hash,
+    )?
+}
+
+/// Executes a single planned item via native MCP handoff (Antigravity/Codex) or the Fal.ai seam.
+pub fn execute_plan_item(
+    mut manifest: MediaManifest, cfg: ProviderConfig, item: PlannedMediaItem,
+    fetch_fal: |FalRequest, str| -> Result<Vec<u8>, MediaError>,
+) -> GenerationOutcome needs { std.sys.Env, std.sys.Fs } fails { MediaError } {
+    match cfg.provider {
+        .None => fail .ProviderDisabled,
+        .Antigravity | .Codex => .HandoffReady {
+            handoff: build_mcp_handoff(cfg.provider, cfg.output_dir, item)?,
+        },
+        .FalAi => {
+            let api_key = resolve_fal_key(cfg)?
+            let bytes = fetch_fal(build_fal_request(cfg, item)?, api_key)?
+            .Generated { entry: ingest_generated_bytes(mut manifest, cfg.output_dir, item, "fal_ai", bytes)? }
+        }
+    }
+}
+
+/// Writes a deterministic JSON bundle of native MCP handoff requests after verifying symlink safety.
+pub fn write_handoff_bundle(handoffs: [McpHandoffRequest], out_path: str) needs { std.sys.Fs } fails { MediaError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\n")
+    let i: u64 = 0
+    while i < handoffs.len() {
+        if i > 0 { out.push_str(",\n") }
+        out.push_str("  "); out.push_str(handoffs[i].payload_json)
+        i = i + 1
+    }
+    out.push_str("\n]\n")
+    write_safe_text(out_path, try { out.to_str()? } catch { _ => "" })?
+}

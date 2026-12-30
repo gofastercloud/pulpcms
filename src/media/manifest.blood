@@ -1,0 +1,439 @@
+namespace pulpcms.media
+
+/// Supported image container formats accepted by the PulpCMS media pipeline.
+@derive(Copy, Eq, Show)
+pub enum MediaFormat { Png, Jpeg, WebP, Avif, Svg }
+
+/// Structured fail-closed errors returned by media planning, persistence, providers, and audits.
+@derive(Eq, Show)
+pub enum MediaError {
+    UnsafePath { path: str },
+    SymlinkRefused { path: str },
+    InvalidSpec { field: str, value: str, line: u64 },
+    DuplicateSpec { slot: str, path: str },
+    EmptyAsset { slug: str },
+    InvalidAssetFormat { slug: str, path: str },
+    FormatMismatch { slug: str, expected: str, actual: str },
+    MissingAltText { slug: str, path: str },
+    OrphanAsset { path: str },
+    BrokenAsset { path: str, target: str },
+    HashMismatch { path: str, expected: str, actual: str },
+    ManifestParse { message: str },
+    ProviderError { provider: str, message: str },
+    MissingCredentials { env_var: str },
+    ProviderDisabled,
+    IoError { path: str, message: str },
+}
+
+/// Content-addressed asset record stored in the media manifest JSON file.
+@derive(Eq, Show)
+pub struct MediaAssetEntry {
+    slug: str, path: str, sha256: str, sha12: str, format: str,
+    bytes: u64, width: u64 = 0, height: u64 = 0,
+    alt: str = "", provider: str = "", prompt_hash: str = "",
+}
+
+/// Deterministic repository-tracked manifest of content-addressed media assets.
+@derive(Eq, Show)
+pub struct MediaManifest { version: u64 = 1, entries: Vec<MediaAssetEntry> = Vec.new() }
+
+/// Single reference to a local or external image asset extracted from content.
+@derive(Eq, Show)
+pub struct MediaUsageRef { source_path: str, target: str, alt: str }
+
+/// Audit summary covering alt text, zero-orphan, zero-broken, and SHA-256 integrity checks.
+@derive(Eq, Show)
+pub struct AssetAuditReport {
+    checked_assets: u64 = 0, checked_refs: u64 = 0,
+    missing_alt: Vec<str> = Vec.new(), orphan_assets: Vec<str> = Vec.new(),
+    broken_refs: Vec<str> = Vec.new(), hash_mismatches: Vec<str> = Vec.new(),
+}
+
+@derive(std.Json)
+priv struct RawManifestDto { version: u64, entries: Vec<RawAssetDto> }
+
+@derive(std.Json)
+priv struct RawAssetDto {
+    slug: str, path: str, sha256: str, sha12: str, format: str,
+    bytes: u64, width: u64, height: u64, alt: str, provider: str, prompt_hash: str,
+}
+
+/// Returns true when the audit report found zero alt-text, orphan, broken, or hash violations.
+pub fn is_audit_clean(report: AssetAuditReport) -> bool {
+    report.missing_alt.is_empty() && report.orphan_assets.is_empty()
+        && report.broken_refs.is_empty() && report.hash_mismatches.is_empty()
+}
+
+/// Returns the canonical lowercase file extension for a supported media format.
+pub fn format_extension(fmt: MediaFormat) -> str {
+    match fmt { .Png => "png", .Jpeg => "jpg", .WebP => "webp", .Avif => "avif", .Svg => "svg" }
+}
+
+/// Parses a file extension or format token into a `MediaFormat`.
+pub fn parse_media_format(raw: str) -> Option<MediaFormat> {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "png" => .Some(.Png), "jpg" | "jpeg" => .Some(.Jpeg), "webp" => .Some(.WebP),
+        "avif" => .Some(.Avif), "svg" => .Some(.Svg), _ => .None,
+    }
+}
+
+priv fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() { if data[i] != prefix[i] { return false } }
+    true
+}
+
+priv fn bytes_eq_at(data: [u8], offset: u64, tag: str) -> bool {
+    if offset + tag.len() > data.len() { return false }
+    for i in 0..tag.len() { if data[offset + i] != tag.byte(i) { return false } }
+    true
+}
+
+priv fn looks_like_svg(data: [u8]) -> bool {
+    let i: u64 = 0
+    while i < data.len() && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13) { i = i + 1 }
+    if bytes_eq_at(data, i, "<svg") { return true }
+    if !bytes_eq_at(data, i, "<?xml") { return false }
+    let text = try { std.text.from_utf8_slice(data)? } catch { _ => return false }
+    std.text.ascii_lower_str(text).contains("<svg")
+}
+
+/// Detects an asset's media format by inspecting container magic bytes (never by filename alone).
+pub fn sniff_media_format(data: [u8]) -> Option<MediaFormat> {
+    if starts_with_bytes(data, [137, 80, 78, 71, 13, 10, 26, 10]) { return .Some(.Png) }
+    if starts_with_bytes(data, [255, 216, 255]) { return .Some(.Jpeg) }
+    if data.len() >= 12 && bytes_eq_at(data, 0, "RIFF") && bytes_eq_at(data, 8, "WEBP") { return .Some(.WebP) }
+    if data.len() >= 12 && bytes_eq_at(data, 4, "ftyp")
+        && (bytes_eq_at(data, 8, "avif") || bytes_eq_at(data, 8, "avis")) { return .Some(.Avif) }
+    if looks_like_svg(data) { return .Some(.Svg) }
+    .None
+}
+
+priv fn hex_nibble(n: u8) -> u8 { if n < 10 { 48 + n } else { 87 + n } }
+
+/// Returns the lowercase 64-character SHA-256 hex digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        out.push_byte(hex_nibble(digest[i] >> 4))
+        out.push_byte(hex_nibble(digest[i] & 15))
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// Returns the first 12 lowercase hex characters of `sha256_hex(data)`.
+pub fn sha12_hex(data: [u8]) -> str {
+    let full = sha256_hex(data)
+    try { std.text.from_utf8_slice(full[0..12])? } catch { _ => full }
+}
+
+/// Returns true for valid lowercase media slugs matching `[a-z0-9][a-z0-9_-]*` without trailing `-`.
+pub fn is_valid_media_slug(slug: str) -> bool {
+    if slug.is_empty() { return false }
+    let first = slug.byte(0)
+    if !((first >= 97 && first <= 122) || (first >= 48 && first <= 57)) || slug.byte(slug.len() - 1) == 45 {
+        return false
+    }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+/// Joins two relative path segments with a single `/` separator using POSIX rules.
+pub fn join_media_path(base: str, child: str) -> str {
+    if base == "." { return child.clone() }
+    if child == "." { return base.clone() }
+    std.path.join(base, child)
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for i in 0..path.len() { if path.byte(i) == 47 { last = i; found = true } }
+    if !found { return "" }
+    try { std.text.from_utf8_slice(path[0..last])? } catch { _ => "" }
+}
+
+/// Builds a content-addressed asset path: `<assets_dir>/<slug>.<sha12>.<ext>`.
+pub fn content_addressed_path(assets_dir: str, slug: str, sha12: str, fmt: MediaFormat) -> str {
+    join_media_path(assets_dir, "${slug}.${sha12}.${format_extension(fmt)}")
+}
+
+priv fn require_safe_media_path(path: str) fails { MediaError } {
+    if !pulpcms.content.is_safe_rel_path(path) { fail .UnsafePath { path: path.clone() } }
+}
+
+priv fn check_no_symlink(path: str) -> bool needs { std.sys.Fs } fails { MediaError } {
+    let info_opt: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "lstat failed" }
+    }
+    match info_opt {
+        .None => false,
+        .Some(std.sys.FileKind.Symlink) => fail .SymlinkRefused { path: path.clone() },
+        .Some(_) => true,
+    }
+}
+
+/// Validates that `path` is a safe relative path and no parent directory or leaf segment is a symlink.
+/// Returns `true` if the leaf exists, or `false` if any prefix is absent without encountering a symlink.
+pub fn ensure_no_symlink_chain(path: str) -> bool needs { std.sys.Fs } fails { MediaError } {
+    require_safe_media_path(path)?
+    let seg_start: u64 = 0
+    while seg_start < path.len() {
+        let seg_end = std.text.find_byte_in(path, seg_start, path.len(), 47)
+        let prefix = try { std.text.from_utf8_slice(path[0..seg_end])? } catch {
+            _ => fail .UnsafePath { path: path.clone() }
+        }
+        if !prefix.is_empty() && prefix != "." { if !check_no_symlink(prefix)? { return false } }
+        if seg_end == path.len() { break }
+        seg_start = seg_end + 1
+    }
+    true
+}
+
+/// Appends a JSON string key/value pair (`"key": "val"`) with optional leading comma.
+pub fn push_json_field(mut out: std.bytes.Bytes, key: str, value: str, comma: bool) {
+    if comma { out.push_str(", ") }
+    out.push_str("\"${key}\": ")
+    std.json.push_str(mut out, value)
+}
+
+/// Appends a JSON unsigned integer key/value pair (`"key": 123`) with optional leading comma.
+pub fn push_json_u64(mut out: std.bytes.Bytes, key: str, value: u64, comma: bool) {
+    if comma { out.push_str(", ") }
+    out.push_str("\"${key}\": ${value}")
+}
+
+/// Lexicographically compares two UTF-8 strings by byte order.
+pub fn compare_str(a: str, b: str) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a.byte(i) < b.byte(i) { return .Less }
+        if a.byte(i) > b.byte(i) { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn write_parent_dir(path: str) needs { std.sys.Fs } fails { MediaError } {
+    let parent = parent_dir_of(path)
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail .IoError { path: parent, message: "failed to create directory" }
+        }
+    }
+}
+
+/// Writes UTF-8 text to `path` after verifying no parent directory or leaf segment is a symlink.
+pub fn write_safe_text(path: str, body: str) needs { std.sys.Fs } fails { MediaError } {
+    let _ = ensure_no_symlink_chain(path)?
+    write_parent_dir(path)?
+    try { std.sys.write_text(path, body)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "failed to write file" }
+    }
+}
+
+priv fn upsert_entry(mut manifest: MediaManifest, move entry: MediaAssetEntry) {
+    let i: u64 = 0
+    while i < manifest.entries.len() {
+        if manifest.entries[i].path == entry.path { manifest.entries[i] = move entry; return () }
+        i = i + 1
+    }
+    manifest.entries.push(move entry)
+}
+
+/// Validates format magic bytes, alt text, and symlink safety before writing a content-addressed asset
+/// under `<assets_dir>/<slug>.<sha12>.<ext>` and registering it in `manifest`.
+pub fn write_asset_and_register(
+    mut manifest: MediaManifest, assets_dir: str, slug: str, alt: str, expected_fmt: MediaFormat,
+    bytes: [u8], width: u64, height: u64, provider: str, prompt_hash: str,
+) -> MediaAssetEntry needs { std.sys.Fs } fails { MediaError } {
+    require_safe_media_path(assets_dir)?
+    if !is_valid_media_slug(slug) { fail .InvalidSpec { field: "slug", value: slug.clone(), line: 0 } }
+    if std.text.trim(alt).is_empty() { fail .MissingAltText { slug: slug.clone(), path: assets_dir.clone() } }
+    if bytes.len() == 0 { fail .EmptyAsset { slug: slug.clone() } }
+    let .Some(actual_fmt) = sniff_media_format(bytes) else {
+        fail .InvalidAssetFormat { slug: slug.clone(), path: assets_dir.clone() }
+    }
+    if actual_fmt != expected_fmt {
+        fail .FormatMismatch { slug: slug.clone(), expected: format_extension(expected_fmt), actual: format_extension(actual_fmt) }
+    }
+    let sha256 = sha256_hex(bytes)
+    let sha12 = try { std.text.from_utf8_slice(sha256[0..12])? } catch { _ => sha256.clone() }
+    let rel_path = content_addressed_path(assets_dir, slug, sha12, expected_fmt)
+    let _ = ensure_no_symlink_chain(rel_path)?
+    write_parent_dir(rel_path)?
+    let owned = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes { owned.push(b) }
+    try { std.sys.Fs.write(rel_path, owned)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: rel_path.clone(), message: "failed to write asset" }
+    }
+    let entry = MediaAssetEntry {
+        slug: slug.clone(), path: rel_path, sha256, sha12, format: format_extension(expected_fmt),
+        bytes: bytes.len(), width, height, alt: alt.clone(), provider: provider.clone(), prompt_hash: prompt_hash.clone(),
+    }
+    upsert_entry(mut manifest, entry.clone())
+    entry
+}
+
+/// Serialises `manifest` deterministically as JSON sorted by asset path.
+pub fn encode_manifest_json(manifest: MediaManifest) -> str {
+    let entries = manifest.entries.clone()
+    entries.sort_by(|a, b| compare_str(a.path, b.path))
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"version\": ${manifest.version},\n  \"entries\": [")
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if i > 0 { out.push_str(",") }
+        out.push_str("\n    {")
+        push_json_field(mut out, "slug", e.slug, false)
+        push_json_field(mut out, "path", e.path, true)
+        push_json_field(mut out, "sha256", e.sha256, true)
+        push_json_field(mut out, "sha12", e.sha12, true)
+        push_json_field(mut out, "format", e.format, true)
+        push_json_u64(mut out, "bytes", e.bytes, true)
+        push_json_u64(mut out, "width", e.width, true)
+        push_json_u64(mut out, "height", e.height, true)
+        push_json_field(mut out, "alt", e.alt, true)
+        push_json_field(mut out, "provider", e.provider, true)
+        push_json_field(mut out, "prompt_hash", e.prompt_hash, true)
+        out.push_str("}")
+        i = i + 1
+    }
+    if entries.len() > 0 { out.push_str("\n  ") }
+    out.push_str("]\n}\n")
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// Decodes and validates a media manifest JSON document, failing closed on invalid schema or unsafe paths.
+pub fn decode_manifest_json(raw: str) -> MediaManifest fails { MediaError } {
+    let dto: RawManifestDto = try { std.json.decode<RawManifestDto>(raw)? } catch {
+        e => fail .ManifestParse { message: "${e}" }
+    }
+    if dto.version != 1 { fail .ManifestParse { message: "unsupported manifest version ${dto.version}" } }
+    let seen = Set.new<str>()
+    let entries = Vec.new<MediaAssetEntry>()
+    for item in dto.entries {
+        require_safe_media_path(item.path)?
+        if !is_valid_media_slug(item.slug) { fail .ManifestParse { message: "invalid slug '${item.slug}'" } }
+        if item.sha256.len() != 64 || item.sha12.len() != 12 || !item.sha256.starts_with(item.sha12) {
+            fail .ManifestParse { message: "invalid digest for '${item.path}'" }
+        }
+        if !seen.insert(item.path.clone()) { fail .ManifestParse { message: "duplicate manifest path '${item.path}'" } }
+        let .Some(_) = parse_media_format(item.format) else {
+            fail .ManifestParse { message: "unsupported format '${item.format}'" }
+        }
+        entries.push(MediaAssetEntry {
+            slug: item.slug.clone(), path: item.path.clone(), sha256: item.sha256.clone(), sha12: item.sha12.clone(),
+            format: item.format.clone(), bytes: item.bytes, width: item.width, height: item.height,
+            alt: item.alt.clone(), provider: item.provider.clone(), prompt_hash: item.prompt_hash.clone(),
+        })
+    }
+    MediaManifest { version: dto.version, entries }
+}
+
+/// Loads a media manifest JSON file after verifying the entire parent and leaf path chain has no symlinks.
+pub fn load_media_manifest(path: str) -> MediaManifest needs { std.sys.Fs } fails { MediaError } {
+    if !ensure_no_symlink_chain(path)? { return MediaManifest {} }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return MediaManifest {}
+        std.sys.IoError { .. } => fail .IoError { path: path.clone(), message: "failed to read manifest" }
+        std.Malformed { .. } => fail .ManifestParse { message: "invalid UTF-8 in media manifest" }
+    }
+    decode_manifest_json(raw)?
+}
+
+/// Saves `manifest` deterministically after verifying the entire parent and leaf path chain has no symlinks.
+pub fn save_media_manifest(manifest: MediaManifest, path: str) needs { std.sys.Fs } fails { MediaError } {
+    write_safe_text(path, encode_manifest_json(manifest))?
+}
+
+/// Looks up the most recent manifest entry registered under `slug`.
+pub fn find_entry_by_slug(manifest: MediaManifest, slug: str) -> Option<MediaAssetEntry> {
+    let i = manifest.entries.len()
+    while i > 0 {
+        i = i - 1
+        if manifest.entries[i].slug == slug { return .Some(manifest.entries[i].clone()) }
+    }
+    .None
+}
+
+priv fn collect_asset_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { MediaError } {
+    if !ensure_no_symlink_chain(dir)? { return () }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail .IoError { path: dir.clone(), message: "failed to list assets directory" }
+    }
+    for entry in entries {
+        if !pulpcms.content.is_safe_rel_path(entry.name) { fail .UnsafePath { path: entry.name.clone() } }
+        let child = join_media_path(dir, entry.name)
+        if entry.kind == std.sys.FileKind.Symlink { fail .SymlinkRefused { path: child } }
+        else if entry.kind == std.sys.FileKind.Dir { collect_asset_files(child, mut out)? }
+        else if entry.kind == std.sys.FileKind.File && !entry.name.ends_with(".json") { out.push(child) }
+    }
+}
+
+priv fn normalise_ref_target(assets_dir: str, target: str) -> str {
+    let clean = std.text.trim(target)
+    if clean.starts_with("./") && clean.len() > 2 {
+        clean = try { std.text.from_utf8_slice(clean[2..clean.len()])? } catch { _ => clean }
+    }
+    if clean.starts_with("${assets_dir}/") || clean == assets_dir || clean.starts_with("/") { return clean }
+    join_media_path(assets_dir, clean)
+}
+
+/// Audits alt text, zero broken references, zero orphan assets, and SHA-256 content integrity.
+pub fn audit_site_media(
+    manifest: MediaManifest, assets_dir: str, refs: [MediaUsageRef],
+) -> AssetAuditReport needs { std.sys.Fs } fails { MediaError } {
+    require_safe_media_path(assets_dir)?
+    let report = AssetAuditReport {}
+    let referenced = Set.new<str>()
+    let manifest_paths = Set.new<str>()
+    for entry in manifest.entries {
+        report.checked_assets = report.checked_assets + 1
+        let _ = manifest_paths.insert(entry.path.clone())
+        if std.text.trim(entry.alt).is_empty() { report.missing_alt.push(entry.path.clone()) }
+        if !ensure_no_symlink_chain(entry.path)? { report.broken_refs.push("manifest:${entry.path}"); continue }
+        let data = try { std.sys.Fs.read(entry.path)? } catch {
+            std.sys.IoError { .. } => { report.broken_refs.push("manifest:${entry.path}"); continue }
+        }
+        let actual = sha256_hex(data)
+        if actual != entry.sha256 { report.hash_mismatches.push("${entry.path}:${entry.sha256}:${actual}") }
+    }
+    for r in refs {
+        if pulpcms.content.is_http_url(r.target) || r.target.starts_with("data:") { continue }
+        report.checked_refs = report.checked_refs + 1
+        if std.text.trim(r.alt).is_empty() { report.missing_alt.push("${r.source_path}:${r.target}") }
+        if !pulpcms.content.is_safe_rel_path(r.target) { report.broken_refs.push("${r.source_path}:${r.target}"); continue }
+        let resolved = normalise_ref_target(assets_dir, r.target)
+        let _ = referenced.insert(resolved.clone())
+        let _ = referenced.insert(r.target.clone())
+        if !manifest_paths.contains(resolved) && !ensure_no_symlink_chain(resolved)? {
+            report.broken_refs.push("${r.source_path}:${r.target}")
+        }
+    }
+    let disk_files = Vec.new<str>()
+    collect_asset_files(assets_dir, mut disk_files)?
+    let all_assets = Set.new<str>()
+    for p in manifest_paths.items_view() { let _ = all_assets.insert(p.clone()) }
+    for p in disk_files { let _ = all_assets.insert(p.clone()) }
+    for asset_path in all_assets.items_view() {
+        if !referenced.contains(asset_path) { report.orphan_assets.push(asset_path.clone()) }
+    }
+    report.orphan_assets.sort(); report.broken_refs.sort(); report.missing_alt.sort(); report.hash_mismatches.sort()
+    report
+}
+
+/// Fails closed with the first structured `MediaError` found in `report`.
+pub fn assert_media_audit_clean(report: AssetAuditReport) fails { MediaError } {
+    if !report.missing_alt.is_empty() { fail .MissingAltText { slug: "", path: report.missing_alt[0].clone() } }
+    if !report.broken_refs.is_empty() { fail .BrokenAsset { path: report.broken_refs[0].clone(), target: report.broken_refs[0].clone() } }
+    if !report.orphan_assets.is_empty() { fail .OrphanAsset { path: report.orphan_assets[0].clone() } }
+    if !report.hash_mismatches.is_empty() { fail .HashMismatch { path: report.hash_mismatches[0].clone(), expected: "", actual: "" } }
+}
