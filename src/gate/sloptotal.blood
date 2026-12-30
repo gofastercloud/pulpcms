@@ -162,7 +162,18 @@ priv fn is_common_abbrev(text: str, dot_pos: u64) -> bool {
     let start = dot_pos
     while start > 0 && is_word_byte(text.byte(start - 1)) { start = start - 1 }
     let w = std.text.ascii_lower_str(slice_str(text, start, dot_pos))
-    w == "mr" || w == "mrs" || w == "ms" || w == "dr" || w == "st" || w == "vs" || w == "etc" || w == "e.g" || w == "i.e"
+    if w == "mr" || w == "mrs" || w == "ms" || w == "dr" || w == "st" || w == "vs" || w == "etc" {
+        return true
+    }
+    if (w == "g" || w == "e") && start >= 2 && text.byte(start - 1) == 46 {
+        let p = start - 1
+        while p > 0 && is_word_byte(text.byte(p - 1)) { p = p - 1 }
+        if p == 0 || text.byte(p - 1) != 46 {
+            let dotted = std.text.ascii_lower_str(slice_str(text, p, dot_pos))
+            return dotted == "e.g" || dotted == "i.e"
+        }
+    }
+    false
 }
 
 priv fn push_trimmed_span(text: str, lo: u64, hi: u64, mut out: Vec<(u64, u64, str)>) {
@@ -361,6 +372,36 @@ pub fn analyse_html_slop(html: str, slop_max: u64) -> SlopReport {
     let report = analyse_slop(visible, slop_max)
     apply_zone1_heading_leak(html, visible, mut report)
     report
+}
+
+/// Returns true if a trimmed URI value starts with `javascript:` or `vbscript:` (ignoring ASCII whitespace/controls).
+fn is_unsafe_uri_value(raw: str) -> bool {
+    let b = std.text.Builder.new()
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch > 32 { b.push_byte(ch) }
+    }
+    let norm = std.text.ascii_lower_str(b.finish())
+    norm.starts_with("javascript:") || norm.starts_with("vbscript:")
+}
+
+/// Returns true when any HTML URI-bearing attribute uses a `javascript:` or `vbscript:` scheme.
+pub fn has_unsafe_uri_attr(html: str) -> bool {
+    let pairs = [
+        ("a", "href"), ("area", "href"), ("link", "href"), ("base", "href"),
+        ("img", "src"), ("script", "src"), ("iframe", "src"), ("source", "src"),
+        ("video", "src"), ("video", "poster"), ("audio", "src"), ("embed", "src"),
+        ("object", "data"), ("form", "action"), ("button", "formaction"), ("input", "formaction"),
+    ]
+    for (tag, attr) in pairs {
+        for src in for_each_tag_open(html, tag) {
+            match get_tag_attr(src, attr) {
+                .Some(v) => if is_unsafe_uri_value(v) { return true },
+                .None => (),
+            }
+        }
+    }
+    false
 }
 
 /// Renders HTML-escaped prose with Slop Hotspot spans wrapped in `<mark class="pulp-slop-hotspot">`.

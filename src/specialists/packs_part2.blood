@@ -119,7 +119,9 @@ priv fn score_content(text: str) -> Vec<CriterionScore> {
     } else if !lang_ok {
         "HTML lang='${lang}' must use en-AU."
     } else { "Remove draft/insider leak(s): ${join_str_list(leaks)}." }
-    let ev_ok = pulpcms.gate.has_concrete_evidence(text) && pulpcms.gate.find_draft_leaks(if is_html { pulpcms.gate.strip_html_to_text(text) } else { text }).is_empty()
+    let has_draft_leak = false
+    for l in leaks { if l.starts_with("draft:") { has_draft_leak = true; break } }
+    let ev_ok = pulpcms.gate.has_concrete_evidence(text) && !has_draft_leak
     let out = Vec.new<CriterionScore>()
     out.push(score_item("clarity", 25, clarity_ok, "Clear multi-sentence structure (${slop.word_count} words).", "Provide at least two clear sentences (>=12 words) and at most one <h1>."))
     out.push(CriterionScore { criterion_id: "slop-free", score: slop_score, note: slop_note })
@@ -302,6 +304,31 @@ priv fn score_web_design(text: str) -> Vec<CriterionScore> {
     out
 }
 
+priv fn has_markdown_cta(text: str) -> bool {
+    let in_fence = false
+    for raw in std.text.lines(text) {
+        let line = std.text.trim(raw)
+        if line.starts_with("```") || line.starts_with("~~~") { in_fence = !in_fence; continue }
+        if in_fence { continue }
+        let pos: u64 = 0
+        while pos < line.len() {
+            let lb = std.text.find_byte_in(line, pos, line.len(), 91)
+            if lb >= line.len() { break }
+            if lb > 0 && (line.byte(lb - 1) == 33 || line.byte(lb - 1) == 92) { pos = lb + 1; continue }
+            let rb = std.text.find_byte_in(line, lb + 1, line.len(), 93)
+            if rb >= line.len() { break }
+            if rb + 1 >= line.len() || line.byte(rb + 1) != 40 { pos = rb + 1; continue }
+            let rp = std.text.find_byte_in(line, rb + 2, line.len(), 41)
+            if rp >= line.len() { break }
+            let label = std.text.trim(pulpcms.gate.slice_str(line, lb + 1, rb))
+            let dest = std.text.trim(pulpcms.gate.slice_str(line, rb + 2, rp))
+            if !label.is_empty() && !dest.is_empty() && !dest.contains("..") && !dest.contains("\\") && pulpcms.content.is_safe_href(dest[0..dest.len()]) { return true }
+            pos = rp + 1
+        }
+    }
+    false
+}
+
 priv fn score_marketing(text: str) -> Vec<CriterionScore> {
     let is_html = pulpcms.gate.is_html_doc(text)
     let slop = if is_html { pulpcms.gate.analyse_html_slop(text, 20) } else { pulpcms.gate.analyse_slop(text, 20) }
@@ -312,10 +339,12 @@ priv fn score_marketing(text: str) -> Vec<CriterionScore> {
     } else if is_html && !pulpcms.gate.has_eyebrow_above_h1(text) {
         "Add a non-empty .pulp-eyebrow above a single <h1>."
     } else { "Provide a clear positioning lead (>=20 words) with single <h1>." }
-    let cta_ok = slop.word_count >= 250 && (if is_html { pulpcms.gate.has_styled_pulp_btn_cta(text) } else { false })
+    let cta_ok = slop.word_count >= 250 && (if is_html { pulpcms.gate.has_styled_pulp_btn_cta(text) } else { has_markdown_cta(text) })
     let cta_fail = if slop.word_count < 250 {
-        "Only ${slop.word_count} words; marketing pages require >=250 words and a styled .pulp-btn CTA."
-    } else { "Add a safe <a class=\"pulp-btn ...\" href=\"...\"> CTA and eliminate unstyled link-only paragraphs." }
+        "Only ${slop.word_count} words; marketing pages require >=250 words and a safe CTA."
+    } else if is_html { "Add a safe <a class=\"pulp-btn ...\" href=\"...\"> CTA and eliminate unstyled link-only paragraphs." }
+    else { "Add a safe Markdown CTA link ([label](href))." }
+    let cta_pass = if is_html { "Depth (${slop.word_count} words) and styled .pulp-btn CTA verified." } else { "Depth (${slop.word_count} words) and safe Markdown CTA link verified." }
     let cred_ok = pulpcms.gate.has_concrete_evidence(text) && leaks.is_empty()
     let tone_ok = slop.passed && leaks.is_empty()
     let tone_fail = if !leaks.is_empty() {
@@ -323,7 +352,7 @@ priv fn score_marketing(text: str) -> Vec<CriterionScore> {
     } else { "Trim hype/buzzwords (SlopTotal avg=${slop.avg_score}, peak=${slop.peak_score})." }
     let out = Vec.new<CriterionScore>()
     out.push(score_item("positioning", 30, has_pos, "Clear eyebrow, single <h1>, and leak-free positioning verified.", pos_fail))
-    out.push(score_item("cta", 25, cta_ok, "Depth (${slop.word_count} words) and styled .pulp-btn CTA verified.", cta_fail))
+    out.push(score_item("cta", 25, cta_ok, cta_pass, cta_fail))
     out.push(score_item("credibility", 25, cred_ok, "Concrete proof points verified with zero leaks.", "Include verifiable links, figures, or standards without draft placeholders."))
     out.push(score_item("tone", 20, tone_ok, "SlopTotal discipline passed (avg=${slop.avg_score}, peak=${slop.peak_score}).", tone_fail))
     out
@@ -348,7 +377,7 @@ priv fn score_visual_qa(text: str) -> Vec<CriterionScore> {
     let fav_ok = pulpcms.gate.has_favicon_link(text)
     let leaks = collect_all_leaks(text, true)
     let low = std.text.ascii_lower_str(text)
-    let no_bad_js = !low.contains("javascript:") && !low.contains("cloudflareinsights") && !low.contains("beacon.min.js")
+    let no_bad_js = !pulpcms.gate.has_unsafe_uri_attr(text) && !low.contains("cloudflareinsights") && !low.contains("beacon.min.js")
     let safe_ok = fav_ok && no_bad_js && leaks.is_empty()
     let safe_fail = if !fav_ok {
         "Missing valid <link rel=\"icon\"> favicon declaration."
@@ -397,7 +426,6 @@ pub fn score_pack(id: SpecialistId, target_text: str, pass_threshold: u64) -> Ru
     }
     let total: u64 = 0
     for f in findings { total = total + f.score }
-    if total > 100 { total = 100 }
     let passed = total >= threshold
     let status = if passed { "passed" } else { "below threshold" }
     RubricVerdict {

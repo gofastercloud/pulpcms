@@ -1,6 +1,7 @@
 namespace pulpcms.gate
 
 /// Draft and editorial reminder phrases that must never ship to published pages.
+/// Note: `"cloudflare dashboard"` is a repo-specific default pending `[gates.slop]` config wiring.
 pub fn draft_leak_lexicon() -> Vec<(str, u64)> {
     let p = Vec.new<(str, u64)>()
     p.push(("should be switched off", 45)); p.push(("cloudflare dashboard", 45))
@@ -9,6 +10,7 @@ pub fn draft_leak_lexicon() -> Vec<(str, u64)> {
 }
 
 /// Internal Zone-1 / insider jargon phrases that must never leak into public copy.
+/// Note: `"0 overrides"` and `"maps p0"` are repo-specific defaults pending `[gates.slop]` config wiring.
 pub fn insider_leak_lexicon() -> Vec<(str, u64)> {
     let p = Vec.new<(str, u64)>()
     p.push(("0 overrides", 45)); p.push(("maps p0", 45))
@@ -72,6 +74,7 @@ pub fn extract_tag_inner_texts(html: str, tag_name: str) -> Vec<str> {
 }
 
 /// Checks `<title>`, `<header>`, and `<h1>` elements for Zone-1 `pure-blood` leaks.
+/// Note: `"pure-blood"` is a repo-specific default pending `[gates.slop]` config wiring.
 pub fn find_title_header_h1_leaks(html: str) -> Vec<str> {
     let hits = Vec.new<str>()
     for tag in ["title", "header", "h1"] {
@@ -287,9 +290,7 @@ pub fn check_page_fragments(html: str) -> u64 {
 
 priv fn has_allowed_img_ext(src: str) -> bool {
     let cut = std.text.find_byte_in(src, 0, std.text.find_byte_in(src, 0, src.len(), 63), 35)
-    let clean = std.text.ascii_lower_str(slice_str(src, 0, cut))
-    clean.ends_with(".webp") || clean.ends_with(".avif") || clean.ends_with(".png")
-        || clean.ends_with(".jpg") || clean.ends_with(".jpeg") || clean.ends_with(".svg")
+    is_image_ext(std.text.ascii_lower_str(slice_str(src, 0, cut)))
 }
 
 /// Inspects all `<img>` tags in `html`, returning `(img_count, missing_dims, bad_alt, bad_format)`.
@@ -377,8 +378,7 @@ pub fn has_styled_pulp_btn_cta(html: str) -> bool {
         if !cls.contains("pulp-btn") { continue }
         match get_tag_attr(a, "href") {
             .Some(h) => {
-                let ht = std.text.ascii_lower_str(std.text.trim(h))
-                if !ht.is_empty() && !ht.starts_with("javascript:") && !ht.starts_with("vbscript:") { return true }
+                if !std.text.trim(h).is_empty() && !is_unsafe_uri_value(h) { return true }
             }
             .None => (),
         }
